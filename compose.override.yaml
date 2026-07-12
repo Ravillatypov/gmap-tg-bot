@@ -1,0 +1,15 @@
+# Dev overlay (spec sec 5.14) - auto-picked up by plain `docker compose up`, no `-f` needed.
+# Bind-mounts ./bot for live-reload and fails fast (restart: "no") instead of crash-looping
+# on a coding mistake. Never merged into the prod profile (compose.prod.yaml is applied
+# instead via explicit `-f`, which disables this auto-discovery).
+services:
+  bot:
+    volumes:
+      - ./bot:/app/bot
+    environment:
+      LOG_LEVEL: DEBUG
+    restart: "no"
+    # Live-reload: watchfiles restarts `python -m bot.main` on any change under /app/bot.
+    # Both watchfiles and the venv it runs from are baked into the image (see Dockerfile),
+    # so this is the same image as prod - only this command/mount/env differ.
+    command: ["python", "-m", "watchfiles", "python -m bot.main", "/app/bot"]

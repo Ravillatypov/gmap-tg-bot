@@ -296,6 +296,7 @@ dependencies = [
     { name = "aiogram" },
     { name = "httpx" },
     { name = "pydantic-settings" },
+    { name = "watchfiles" },
 ]
 
 [package.dev-dependencies]
@@ -304,7 +305,6 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "respx" },
     { name = "ruff" },
-    { name = "watchfiles" },
 ]
 
 [package.metadata]
@@ -312,6 +312,7 @@ requires-dist = [
     { name = "aiogram", specifier = ">=3" },
     { name = "httpx" },
     { name = "pydantic-settings" },
+    { name = "watchfiles" },
 ]
 
 [package.metadata.requires-dev]
@@ -320,7 +321,6 @@ dev = [
     { name = "pytest-asyncio" },
     { name = "respx" },
     { name = "ruff" },
-    { name = "watchfiles" },
 ]
 
 [[package]]

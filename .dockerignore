@@ -1,0 +1,20 @@
+# Build context exclusions (spec sec 5.12) - keeps secrets, dev/company state, and VCS
+# metadata out of the image build context entirely (not just out of the final image).
+.env
+.env.*
+!.env.example
+.git
+.gitignore
+.company/
+tests/
+README.md
+
+.venv/
+__pycache__/
+*.pyc
+.pytest_cache/
+.ruff_cache/
+dist/
+*.egg-info/
+
+.claude/

@@ -1,0 +1,9 @@
+# Prod overlay (spec sec 5.15) - applied explicitly: `docker compose -f compose.yaml -f
+# compose.prod.yaml up -d --build`. No bind-mount (the image is self-contained) and
+# `restart: unless-stopped` so the bot survives a VPS reboot/crash without an external
+# supervisor. Same image/Dockerfile as dev - only these env values differ.
+services:
+  bot:
+    restart: unless-stopped
+    environment:
+      LOG_LEVEL: INFO

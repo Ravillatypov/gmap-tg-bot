@@ -11,9 +11,19 @@ import logging
 import sys
 
 from aiogram import Bot, Dispatcher
+from aiogram.exceptions import TelegramAPIError
 
 from bot.config import get_settings
 from bot.handlers import commands, message
+
+logger = logging.getLogger(__name__)
+
+# Telegram API errors during startup (e.g. an invalid/not-yet-propagated token) must not
+# crash the process - see task_005 edge case: a bad token retries with backoff instead of a
+# container crash loop. Transient network errors are already retried internally by aiogram's
+# own polling loop; this only covers failures that surface as an exception out of
+# `start_polling` itself (e.g. `bot.me()` rejecting the token with 401 on startup).
+STARTUP_RETRY_DELAY_SECONDS = 5
 
 
 async def main() -> None:
@@ -33,7 +43,16 @@ async def main() -> None:
     dp.include_router(commands.router)
     dp.include_router(message.router)
 
-    await dp.start_polling(bot)
+    while True:
+        try:
+            await dp.start_polling(bot)
+            return
+        except TelegramAPIError:
+            logger.exception(
+                "Telegram API rejected startup (invalid token?) - retrying in %ss",
+                STARTUP_RETRY_DELAY_SECONDS,
+            )
+            await asyncio.sleep(STARTUP_RETRY_DELAY_SECONDS)
 
 
 if __name__ == "__main__":

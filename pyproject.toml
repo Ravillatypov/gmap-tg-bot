@@ -7,6 +7,9 @@ dependencies = [
     "aiogram>=3",
     "httpx",
     "pydantic-settings",
+    # Runtime (not dev-only): ships in the image so the dev compose override can drive
+    # live-reload (`python -m watchfiles ...`) without a second, dev-only image (task_005).
+    "watchfiles",
 ]
 
 [dependency-groups]
@@ -15,7 +18,6 @@ dev = [
     "pytest-asyncio",
     "respx",
     "ruff",
-    "watchfiles",
 ]
 
 [tool.ruff]

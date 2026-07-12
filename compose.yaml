@@ -1,0 +1,8 @@
+# Base, mode-neutral compose file (spec sec 5.13). Auto-merged with compose.override.yaml
+# by plain `docker compose ...` (dev, zero flags); prod opts out of that auto-merge by
+# passing explicit `-f compose.yaml -f compose.prod.yaml`.
+services:
+  bot:
+    build: .
+    env_file: .env
+    restart: "no"
