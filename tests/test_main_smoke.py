@@ -199,8 +199,12 @@ async def test_start_and_help_send_identical_onboarding_text(wired_dispatcher, m
     assert sent_texts[1] == ONBOARDING_TEXT
 
 
-async def test_catchall_replies_with_stub_text_for_plain_message(wired_dispatcher, monkeypatch):
-    from bot.replies.texts import STUB_REPLY_TEXT
+async def test_catchall_replies_with_no_link_text_for_plain_message(wired_dispatcher, monkeypatch):
+    """A plain message with no Google Maps link gets the S-4 NO_LINK_TEXT reply (task_004:
+    real resolve() pipeline replaces the old STUB_REPLY_TEXT placeholder). Two outgoing
+    calls are expected: the typing indicator (sendChatAction), then the S-4 reply.
+    """
+    from bot.replies.texts import NO_LINK_TEXT
 
     dp, bot = wired_dispatcher
 
@@ -210,17 +214,18 @@ async def test_catchall_replies_with_stub_text_for_plain_message(wired_dispatche
     update = _build_update(_build_message(text="how do I use this?"), update_id=1)
     await dp.feed_update(bot, update)
 
-    assert sent.await_count == 1
-    assert sent.await_args.args[0].text == STUB_REPLY_TEXT
+    assert sent.await_count == 2
+    sent_texts = [getattr(call.args[0], "text", None) for call in sent.await_args_list]
+    assert NO_LINK_TEXT in sent_texts
 
 
 async def test_catchall_does_not_raise_on_non_text_message(wired_dispatcher, monkeypatch):
     """Edge case (spec: non-text message, e.g. sticker/photo - catch-all must not crash).
 
-    Acceptance criteria: any non-command message (including non-text ones) gets the stub
-    reply and does not crash the process.
+    A sticker with no caption yields an empty resolve() input text, which is treated
+    identically to any other link-less message: the S-4 NO_LINK_TEXT reply, no crash.
     """
-    from bot.replies.texts import STUB_REPLY_TEXT
+    from bot.replies.texts import NO_LINK_TEXT
 
     dp, bot = wired_dispatcher
 
@@ -240,14 +245,18 @@ async def test_catchall_does_not_raise_on_non_text_message(wired_dispatcher, mon
 
     await dp.feed_update(bot, update)  # must not raise
 
-    assert sent.await_count == 1
-    assert sent.await_args.args[0].text == STUB_REPLY_TEXT
+    assert sent.await_count == 2
+    sent_texts = [getattr(call.args[0], "text", None) for call in sent.await_args_list]
+    assert NO_LINK_TEXT in sent_texts
 
 
 async def test_catchall_does_not_raise_when_sending_reply_fails(wired_dispatcher, monkeypatch):
     """NFR (the bot must not crash on any input): even if the outgoing Bot API call itself
-    raises, the catch-all handler must swallow the exception (try/except + logging) so
-    that processing the update completes instead of propagating and killing the process.
+    raises (here, on the very first call - sendChatAction), the message handler must
+    swallow the exception (try/except + logging) so that processing the update completes
+    instead of propagating and killing the process. The message text has no link, so
+    resolve() itself would not need any network call anyway - this test only exercises the
+    "the Bot API transport is down" failure mode (spec.md sec 6, scenario 10).
     """
     dp, bot = wired_dispatcher
 

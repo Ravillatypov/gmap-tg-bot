@@ -1,8 +1,8 @@
 """Product-facing reply texts (English).
 
-Only S-3 (onboarding) and the temporary stub-reply text are defined here.
-S-1/S-2/S-4 (resolved point / cannot resolve / no link found) are introduced
-in GTG-005 once the resolver pipeline is implemented.
+S-3 (onboarding) and the error screens (S-2/A, S-2/B, S-4) are defined here.
+S-1 (resolved point) has no standalone text — it is rendered via
+sendVenue/sendLocation with a keyboard.
 """
 
 # S-3 — Onboarding (/start, /help). Source: ux/screens.md §S-3.
@@ -15,9 +15,15 @@ ONBOARDING_TEXT = (
     "Try it: paste a link now."
 )
 
-# Temporary reply for any non-command message until the resolver pipeline
-# (GTG-002+) is wired up. Signals explicitly that this is not the final behavior.
-STUB_REPLY_TEXT = (
-    "Link resolving isn't wired up yet — this is a placeholder reply. "
-    "The real Google Maps resolving logic lands in a follow-up task."
+# S-2/A — link present but format unsupported / not Google Maps (screens.md §S-2 variant A).
+UNSUPPORTED_FORMAT_TEXT = (
+    "Can't open this link yet.\nSupported: Google Maps links and\nmaps.app.goo.gl short links.\nSend one of those."
 )
+
+# S-2/B — Maps link present but resolve failed/broken/timeout (screens.md §S-2 variant B).
+RESOLVE_FAILED_TEXT = (
+    "Couldn't read that Google Maps link.\nIt may be broken or expired — send it\nagain, or send a different one."
+)
+
+# S-4 — no link found in the message at all (screens.md §S-4).
+NO_LINK_TEXT = "No Google Maps link found.\nPaste a link (full or maps.app.goo.gl)\nand I'll turn it into a point."

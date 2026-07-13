@@ -15,6 +15,7 @@ from aiogram.exceptions import TelegramAPIError
 
 from bot.config import get_settings
 from bot.handlers import commands, message
+from bot.observability import JsonLogFormatter
 
 logger = logging.getLogger(__name__)
 
@@ -29,11 +30,9 @@ STARTUP_RETRY_DELAY_SECONDS = 5
 async def main() -> None:
     settings = get_settings()
 
-    logging.basicConfig(
-        level=settings.log_level,
-        stream=sys.stdout,
-        format="%(asctime)s %(levelname)s %(name)s: %(message)s",
-    )
+    handler = logging.StreamHandler(stream=sys.stdout)
+    handler.setFormatter(JsonLogFormatter())
+    logging.basicConfig(level=settings.log_level, handlers=[handler])
 
     bot = Bot(token=settings.telegram_bot_token)
     dp = Dispatcher()
