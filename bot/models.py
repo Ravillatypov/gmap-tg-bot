@@ -1,6 +1,9 @@
-"""Minimal domain type stubs (spec §5.7). No logic - populated in GTG-002+."""
+"""Domain types for the resolve pipeline (spec §5.7 of GTG-001, finalized in GTG-002)."""
 
 from dataclasses import dataclass
+from typing import Literal
+
+ResolveErrorKind = Literal["not_a_link", "unsupported_format", "resolve_failed"]
 
 
 @dataclass
@@ -14,4 +17,4 @@ class ResolvedPoint:
 
 @dataclass
 class ResolveError:
-    kind: str  # 'not_a_link' | 'unsupported_format' | 'resolve_failed'
+    kind: ResolveErrorKind
