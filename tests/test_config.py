@@ -42,8 +42,9 @@ def test_settings_without_token_raises_validation_error(monkeypatch):
     """Error path: missing TELEGRAM_BOT_TOKEN must fail fast with ValidationError."""
     monkeypatch.delenv("TELEGRAM_BOT_TOKEN", raising=False)
 
-    from bot.config import Settings
     from pydantic import ValidationError
+
+    from bot.config import Settings
 
     with pytest.raises(ValidationError):
         Settings(_env_file=None)
