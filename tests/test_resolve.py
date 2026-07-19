@@ -3,22 +3,21 @@
 Covers spec.md section 3 ("bot/resolver/__init__.py") contract for
 ``resolve(text, settings) -> ResolvedPoint | ResolveError``: dispatch by
 ``detect()`` format, delegation to ``parse_full_url`` for ``full_url``,
-delegation to the real (respx-mocked) ``follow_redirect``/``resolve_via_api``
+delegation to the real (respx-mocked) ``follow_redirect``/``resolve_via_places``
 for ``short_link``, and - the one non-obvious branch in the whole task - that
-the ``ResolveMapsUrls`` fallback is attempted ONLY when ``follow_redirect``
-reached a final URL with no parsable coordinates, never when
-``follow_redirect`` itself already failed (timeout / disallowed host / >5 hops
-/ network exception), per api.md §1's "Outcome mapping" table.
+the Places Text Search fallback is attempted ONLY when ``follow_redirect``
+reached a final URL with no parsable coordinates but a usable place name, never
+when ``follow_redirect`` itself already failed (timeout / disallowed host / >5
+hops / network exception), per api.md §1's "Outcome mapping" table.
 
-Every ``short_link`` test uses the *real* ``follow_redirect``/``resolve_via_api``
-implementations (task_002/task_004, already GREEN) through respx-mocked HTTP,
-never simplified fakes - so these tests double as an integration check of the
-whole chain. Where a test needs to prove "the fallback was/was not attempted"
-without depending on respx's host-allowlist side effects, it monkeypatches the
-``resolve_via_api`` name in ``bot.resolver``'s own namespace with a call-recording
-spy - this only works once ``resolve()`` imports the symbol directly (``from
-bot.resolver.resolve_api import resolve_via_api``), exactly as sketched in
-spec.md §3's contract.
+Every ``short_link`` test uses the *real* ``follow_redirect``/``resolve_via_places``
+implementations through respx-mocked HTTP, never simplified fakes - so these
+tests double as an integration check of the whole chain. Where a test needs to
+prove "the fallback was/was not attempted" without depending on respx's
+host-allowlist side effects, it monkeypatches the ``resolve_via_places`` name in
+``bot.resolver``'s own namespace with a call-recording spy - this only works
+because ``resolve()`` imports the symbol directly (``from
+bot.resolver.resolve_api import resolve_via_places``).
 
 Imports of ``bot.resolver.resolve`` are done lazily inside each test function
 (not at module level), matching the pattern in ``tests/test_shortlink.py`` /
@@ -40,18 +39,20 @@ from bot.resolver.url_parser import parse_full_url
 PLACEHOLDER_TOKEN = "test-token-placeholder"  # nosec - not a real secret
 API_KEY = "test-google-maps-api-key-placeholder"  # nosec - not a real secret
 
-RESOLVE_MAPS_URLS_ENDPOINT = "https://routes.googleapis.com/v1:resolveMapsUrls"
+PLACES_SEARCH_TEXT_ENDPOINT = "https://places.googleapis.com/v1/places:searchText"
 
 SHORT_URL = "https://maps.app.goo.gl/abc123"
 FINAL_URL_WITH_COORDS = "https://www.google.com/maps/@59.4372,24.7454,17z"
 FINAL_URL_NO_COORDS = "https://www.google.com/maps/place/SomeName/"
 
 FALLBACK_SUCCESS_JSON = {
-    "place": {
-        "location": {"latitude": 1.23, "longitude": 4.56},
-        "displayName": {"text": "Some Cafe"},
-        "formattedAddress": "1 Example St, Tallinn, Estonia",
-    }
+    "places": [
+        {
+            "location": {"latitude": 1.23, "longitude": 4.56},
+            "displayName": {"text": "Some Cafe"},
+            "formattedAddress": "1 Example St, Tallinn, Estonia",
+        }
+    ]
 }
 
 
@@ -70,20 +71,19 @@ def settings_with_key() -> Settings:
     return make_settings(GOOGLE_MAPS_API_KEY=API_KEY)
 
 
-def _install_never_call_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, Settings]]:
-    """Replace ``bot.resolver.resolve_via_api`` with a call-recording spy.
+def _install_never_call_spy(monkeypatch: pytest.MonkeyPatch) -> list[tuple[str, str, Settings]]:
+    """Replace ``bot.resolver.resolve_via_places`` with a call-recording spy.
 
-    Returns the (empty, growing) list of recorded calls so the caller can
-    assert it stayed empty. ``raising=False`` because, pre-implementation,
-    ``bot.resolver`` (still a 1-line stub) has no such attribute at all yet.
+    Returns the (empty, growing) list of recorded ``(text_query, source_url,
+    settings)`` calls so the caller can assert it stayed empty.
     """
-    calls: list[tuple[str, Settings]] = []
+    calls: list[tuple[str, str, Settings]] = []
 
-    async def _spy(short_url: str, settings: Settings) -> ResolveError:
-        calls.append((short_url, settings))
+    async def _spy(text_query: str, source_url: str, settings: Settings) -> ResolveError:
+        calls.append((text_query, source_url, settings))
         return ResolveError("resolve_failed")
 
-    monkeypatch.setattr(resolver_module, "resolve_via_api", _spy, raising=False)
+    monkeypatch.setattr(resolver_module, "resolve_via_places", _spy, raising=False)
     return calls
 
 
@@ -131,7 +131,7 @@ class TestFullUrlDelegatesToUrlParser:
 
 class TestShortLinkSuccessfulRedirectSkipsFallback:
     """Case 4: short_link, redirect resolves to coordinates directly -> ResolvedPoint,
-    resolve_via_api is NEVER called - checked both without and with an API key set."""
+    resolve_via_places is NEVER called - checked both without and with an API key set."""
 
     @respx.mock
     async def test_returns_resolved_point_and_skips_fallback_without_api_key(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -161,12 +161,12 @@ class TestShortLinkSuccessfulRedirectSkipsFallback:
         assert isinstance(result, ResolvedPoint)
         assert result.lat == pytest.approx(59.4372)
         assert result.lng == pytest.approx(24.7454)
-        assert fallback_calls == [], "resolve_via_api must not be attempted when the redirect already succeeded"
+        assert fallback_calls == [], "resolve_via_places must not be attempted when the redirect already succeeded"
 
 
 class TestShortLinkNoCoordinatesWithoutApiKey:
     """Case 5: short_link, redirect completes but final URL has no coordinates, no
-    API key set -> resolve_failed, resolve_via_api is never called."""
+    API key set -> resolve_failed, resolve_via_places is never called."""
 
     @respx.mock
     async def test_returns_resolve_failed_without_attempting_fallback(self, monkeypatch: pytest.MonkeyPatch) -> None:
@@ -183,14 +183,14 @@ class TestShortLinkNoCoordinatesWithoutApiKey:
 
 
 class TestShortLinkNoCoordinatesFallbackSucceeds:
-    """Case 6: short_link, redirect completes without coordinates, API key set,
-    ResolveMapsUrls fallback succeeds -> ResolvedPoint from resolve_api."""
+    """Case 6: short_link, redirect completes without coordinates but with a place
+    name, API key set, Places Text Search fallback succeeds -> ResolvedPoint."""
 
     @respx.mock
     async def test_returns_resolved_point_from_fallback(self) -> None:
         respx.get(SHORT_URL).mock(return_value=httpx.Response(302, headers={"Location": FINAL_URL_NO_COORDS}))
         respx.get(FINAL_URL_NO_COORDS).mock(return_value=httpx.Response(200, text="<html></html>"))
-        respx.get(RESOLVE_MAPS_URLS_ENDPOINT).mock(return_value=httpx.Response(200, json=FALLBACK_SUCCESS_JSON))
+        respx.post(PLACES_SEARCH_TEXT_ENDPOINT).mock(return_value=httpx.Response(200, json=FALLBACK_SUCCESS_JSON))
 
         from bot.resolver import resolve
 
@@ -201,32 +201,39 @@ class TestShortLinkNoCoordinatesFallbackSucceeds:
         assert result.lng == pytest.approx(4.56)
         assert result.title == "Some Cafe"
         assert result.address == "1 Example St, Tallinn, Estonia"
+        # source_url carried through is the original short link, not the final one.
+        assert result.source_url == SHORT_URL
 
     @respx.mock
-    async def test_fallback_is_called_with_the_original_short_url_not_the_final_one(self) -> None:
+    async def test_fallback_is_queried_with_the_place_name_from_the_final_url(self, monkeypatch: pytest.MonkeyPatch) -> None:
         respx.get(SHORT_URL).mock(return_value=httpx.Response(302, headers={"Location": FINAL_URL_NO_COORDS}))
         respx.get(FINAL_URL_NO_COORDS).mock(return_value=httpx.Response(200, text="<html></html>"))
-        fallback_route = respx.get(RESOLVE_MAPS_URLS_ENDPOINT).mock(
-            return_value=httpx.Response(200, json=FALLBACK_SUCCESS_JSON)
-        )
+
+        calls: list[tuple[str, str]] = []
+
+        async def _spy(text_query: str, source_url: str, settings: Settings) -> ResolvedPoint:
+            calls.append((text_query, source_url))
+            return ResolvedPoint(lat=1.23, lng=4.56, title="Some Cafe", address=None, source_url=source_url)
+
+        monkeypatch.setattr(resolver_module, "resolve_via_places", _spy, raising=False)
 
         from bot.resolver import resolve
 
         await resolve(SHORT_URL, settings_with_key())
 
-        assert fallback_route.called
-        assert fallback_route.calls.last.request.url.params["url"] == SHORT_URL
+        # Queried by the place name extracted from the final URL, carrying the original short link.
+        assert calls == [("SomeName", SHORT_URL)]
 
 
 class TestShortLinkNoCoordinatesFallbackAlsoFails:
     """Case 7: short_link, redirect completes without coordinates, API key set,
-    ResolveMapsUrls fallback also fails (e.g. 404) -> resolve_failed."""
+    Places Text Search fallback also fails (e.g. 404) -> resolve_failed."""
 
     @respx.mock
     async def test_returns_resolve_failed(self) -> None:
         respx.get(SHORT_URL).mock(return_value=httpx.Response(302, headers={"Location": FINAL_URL_NO_COORDS}))
         respx.get(FINAL_URL_NO_COORDS).mock(return_value=httpx.Response(200, text="<html></html>"))
-        respx.get(RESOLVE_MAPS_URLS_ENDPOINT).mock(return_value=httpx.Response(404, json={"error": "not found"}))
+        respx.post(PLACES_SEARCH_TEXT_ENDPOINT).mock(return_value=httpx.Response(404, json={"error": "not found"}))
 
         from bot.resolver import resolve
 
@@ -239,7 +246,7 @@ class TestRedirectLevelFailureNeverAttemptsFallback:
     """Case 8 (the key design fork, spec.md §3 / api.md §1): when follow_redirect
     itself already returns ResolveError('resolve_failed') - e.g. a timeout or a
     disallowed host on some hop - resolve() must return that failure as-is and
-    must NEVER attempt the ResolveMapsUrls fallback, even though an API key is
+    must NEVER attempt the Places Text Search fallback, even though an API key is
     set. This is the one branch that distinguishes "redirect-level failure"
     from "redirect succeeded but no coordinates" (case 5/6/7 above), and it is
     the whole reason resolve() cannot simply reuse resolve_shortlink()'s

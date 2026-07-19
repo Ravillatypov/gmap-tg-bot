@@ -75,6 +75,30 @@ def _extract_title(url: str, params: dict[str, str]) -> str | None:
     return None
 
 
+def extract_place_query(url: str) -> str | None:
+    """Best-effort free-text place query (name/address) from a resolved Maps URL.
+
+    Place/``ftid`` links resolve to a URL that carries only ``q=<name/address>``
+    (or ``query=``) with no coordinates anywhere; this returns that text so a
+    Places lookup can turn it into a point. Transparently unwraps a
+    ``consent.google.com`` interstitial (EU cookieless clients) by following its
+    ``continue=`` target. Returns None when there is no usable free-text query
+    (missing, empty, or itself a coordinate pair - the latter already handled by
+    ``parse_full_url``).
+    """
+    try:
+        host = (urlsplit(url).hostname or "").lower()
+    except ValueError:
+        return None
+    params = _query_params(url)
+    if host == "consent.google.com":
+        cont = params.get("continue")
+        return extract_place_query(cont) if cont else None
+    # Same free-text source as the venue title: /place/<name>/ path or q=/query=,
+    # excluding bare coordinate pairs (those are handled by parse_full_url).
+    return _extract_title(url, params)
+
+
 def parse_full_url(url: str) -> ResolvedPoint | ResolveError:
     try:
         params = _query_params(url)

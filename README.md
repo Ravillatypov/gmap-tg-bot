@@ -60,9 +60,10 @@ both environments.
 ### Google Maps API key (optional)
 
 `GOOGLE_MAPS_API_KEY` enables a fallback for short links (`maps.app.goo.gl`) whose destination
-can't be determined by simply following the redirect: the bot calls the Routes API's
-`resolveMapsUrls` method with the key to resolve them instead. Leaving `GOOGLE_MAPS_API_KEY`
-empty disables the fallback — short links that don't resolve via redirect will fail with the
+carries only a place name/address (no coordinates in the URL — typical for `ftid` place links):
+the bot looks the place up via the Places API (New) **Text Search** endpoint
+(`places:searchText`) with the key. Requires "Places API (New)" enabled on the key's project.
+Leaving `GOOGLE_MAPS_API_KEY` empty disables the fallback — such links will fail with the
 "couldn't resolve the link" error instead.
 
 To get a key:
@@ -90,7 +91,7 @@ To get a key:
 | Var | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | yes | — | Bot token from [@BotFather](https://t.me/BotFather); dev and prod use different tokens (different bots). |
-| `GOOGLE_MAPS_API_KEY` | no | `None` (empty string is treated as unset) | Enables the `resolveMapsUrls` fallback (ADR-0001) for short links the redirect-follow can't resolve. Empty = follow-redirect only. |
+| `GOOGLE_MAPS_API_KEY` | no | `None` (empty string is treated as unset) | Enables the Places Text Search fallback (`places:searchText`, ADR-0001) for short links that resolve to a place name/address but no coordinates. Needs "Places API (New)" enabled. Empty = follow-redirect only. |
 | `LOG_LEVEL` | no | `INFO` (the **dev** overlay, `compose.override.yaml`, forces `DEBUG`; the **prod** overlay, `compose.prod.yaml`, explicitly sets `INFO`) | Logging verbosity. |
 | `HTTP_TIMEOUT` | no | `6` (seconds) | Timeout for outgoing HTTP requests (latency NFR). |
 

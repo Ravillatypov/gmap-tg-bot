@@ -34,6 +34,11 @@ async def main() -> None:
     handler.setFormatter(JsonLogFormatter())
     logging.basicConfig(level=settings.log_level, handlers=[handler])
 
+    # httpx logs every request line at INFO, including the full outbound URL
+    # (user place data, and historically the API key in the query string) -
+    # a privacy/secret leak. Cap it at WARNING regardless of LOG_LEVEL.
+    logging.getLogger("httpx").setLevel(logging.WARNING)
+
     bot = Bot(token=settings.telegram_bot_token)
     dp = Dispatcher()
 

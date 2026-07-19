@@ -286,3 +286,62 @@ class TestGarbageInputNeverRaises:
 
         assert isinstance(result, ResolveError)
         assert result.kind == "unsupported_format"
+
+
+class TestExtractPlaceQuery:
+    """extract_place_query: free-text place name/address for the Places fallback.
+
+    Regression for the class of place/ftid short links from the field logs, whose
+    resolved URL carries only ``q=<name/address>`` + ``ftid=<hex>`` and no
+    coordinates anywhere, so parse_full_url returns unsupported_format.
+    """
+
+    # The exact final URL shape from the field logs (place name + ftid, no coords).
+    FTID_URL = (
+        "https://www.google.com/maps?q=Parque+de+Merendas+do+Magoito,+Estr.+de+Santa+Maria+124,"
+        "+S%C3%A3o+Jo%C3%A3o+das+Lampas&ftid=0xd1ed942ea09cb31:0x8b3c74a1a8cd1638&entry=gps"
+    )
+    # The consent.google.com interstitial wrapping that same maps URL in `continue=`.
+    CONSENT_URL = (
+        "https://consent.google.com/ml?continue=https://maps.google.com/maps%3Fq%3DParque%2Bde"
+        "%2BMerendas%2Bdo%2BMagoito%26ftid%3D0xd1ed942ea09cb31:0x8b3c74a1a8cd1638&gl=DE&hl=fi"
+    )
+
+    def test_extracts_place_name_and_address_from_q(self) -> None:
+        from bot.resolver.url_parser import extract_place_query
+
+        assert extract_place_query(self.FTID_URL) == (
+            "Parque de Merendas do Magoito, Estr. de Santa Maria 124, São João das Lampas"
+        )
+
+    def test_parse_full_url_still_unsupported_for_the_same_link(self) -> None:
+        # Confirms why the fallback is needed: no coordinates -> unsupported_format.
+        result = parse_full_url(self.FTID_URL)
+        assert isinstance(result, ResolveError)
+        assert result.kind == "unsupported_format"
+
+    def test_unwraps_consent_interstitial_via_continue(self) -> None:
+        from bot.resolver.url_parser import extract_place_query
+
+        assert extract_place_query(self.CONSENT_URL) == "Parque de Merendas do Magoito"
+
+    def test_extracts_from_place_path(self) -> None:
+        from bot.resolver.url_parser import extract_place_query
+
+        assert extract_place_query("https://www.google.com/maps/place/Some+Cafe/") == "Some Cafe"
+
+    def test_returns_none_when_q_is_a_coordinate_pair(self) -> None:
+        from bot.resolver.url_parser import extract_place_query
+
+        # A coordinate q= is handled by parse_full_url, not the text fallback.
+        assert extract_place_query("https://www.google.com/maps?q=59.4372,24.7454") is None
+
+    def test_returns_none_when_no_place_text(self) -> None:
+        from bot.resolver.url_parser import extract_place_query
+
+        assert extract_place_query("https://www.google.com/maps/@59.4372,24.7454,17z") is None
+
+    def test_never_raises_on_garbage(self) -> None:
+        from bot.resolver.url_parser import extract_place_query
+
+        assert extract_place_query("not a url at all") is None

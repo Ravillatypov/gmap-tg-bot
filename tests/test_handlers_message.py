@@ -8,7 +8,7 @@ tests/test_main_smoke.py: a real ``Dispatcher.feed_update()`` with real ``Messag
 aiogram would make an actual Telegram Bot API HTTP call), via ``AsyncMock``. In addition,
 ``bot.handlers.message.resolve`` (the name imported into the handler module, not the
 ``bot.resolver.resolve`` source - see tests/test_resolve.py's identical monkeypatch
-pattern for ``resolve_via_api``) is monkeypatched in most tests so this file exercises
+pattern for ``resolve_via_places``) is monkeypatched in most tests so this file exercises
 handler-level dispatch logic only, never real network calls; resolve()'s own contract is
 already covered end to end by tests/test_resolve.py / tests/test_shortlink.py.
 

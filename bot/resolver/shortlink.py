@@ -21,6 +21,12 @@ logger = logging.getLogger(__name__)
 USER_AGENT = "gmap-tg-bot/1.0 (+https://github.com/<owner>/gmap-tg)"
 MAX_HOPS = 5  # max number of GET requests in the chain (initial request counts as hop 1)
 
+# Cookieless clients from certain regions (e.g. EU datacenter IPs) get redirected
+# to consent.google.com, which would otherwise become the terminal URL and hide
+# the place data behind a consent wall. Presenting a "consent already given"
+# cookie makes Google serve the real maps redirect chain instead.
+_CONSENT_COOKIES = {"CONSENT": "YES+", "SOCS": "CAI"}
+
 _ALLOWED_HOSTS_EXACT = {"maps.app.goo.gl", "google.com"}
 _ALLOWED_HOST_SUFFIX = ".google.com"
 
@@ -45,7 +51,9 @@ async def follow_redirect(url: str, settings: Settings) -> str | ResolveError:
     """
     current_url = url
     try:
-        async with httpx.AsyncClient(follow_redirects=False, timeout=settings.http_timeout) as client:
+        async with httpx.AsyncClient(
+            follow_redirects=False, timeout=settings.http_timeout, cookies=_CONSENT_COOKIES
+        ) as client:
             for _hop in range(MAX_HOPS):
                 try:
                     host = httpx.URL(current_url).host
