@@ -1,10 +1,13 @@
-"""Tests for bot/resolver/detect.py: find and classify the first Google Maps link
-in free-form message text (task_002, GTG-002, spec §5.2 / §5.7).
+"""Tests for bot/resolver/detect.py: find and classify the first Google or Apple
+Maps link in free-form message text (task_002, GTG-002, spec §5.2 / §5.7; extended
+in GTG-008 task_001 with Apple hosts, provider, and raw_url).
 
 detect() must scan URLs left-to-right (order of appearance), classify each candidate
 by host/path, and return the first one that qualifies as a Maps link
 (full_url | short_link | unsupported_link). Non-Maps URLs are skipped silently and do
-not short-circuit the scan. No qualifying link -> DetectedLink("no_link", None).
+not short-circuit the scan. No qualifying link -> DetectedLink("no_link", None, None, None).
+Every qualifying link also carries a provider ("google" | "apple") and, when the
+trailing-punctuation rstrip trimmed the matched candidate, the untrimmed raw_url.
 """
 
 import dataclasses
@@ -155,3 +158,349 @@ class TestResultInvariants:
         maps_result = detect("https://maps.app.goo.gl/abc123")
         assert maps_result.format != "no_link"
         assert maps_result.url is not None
+
+    def test_provider_is_none_iff_no_link(self) -> None:
+        no_link_result = detect("nothing here")
+        assert no_link_result.provider is None
+        assert no_link_result.raw_url is None
+
+        maps_result = detect("https://maps.app.goo.gl/abc123")
+        assert maps_result.provider is not None
+
+
+class TestAppleShortLink:
+    def test_apple_short_link_detected_as_is(self) -> None:
+        text = "https://maps.apple/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple/p/AbCdEf12"
+        assert result.raw_url is None
+
+    def test_apple_short_link_uppercase_host_is_detected(self) -> None:
+        text = "https://MAPS.APPLE/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+
+    def test_apple_short_link_id_of_six_chars_is_the_boundary(self) -> None:
+        text = "https://maps.apple/p/AbCdEf"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+
+    def test_apple_short_link_id_of_five_chars_is_unsupported(self) -> None:
+        text = "https://maps.apple/p/AbCdE"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_apple_short_link_id_with_dot_underscore_tilde_hyphen(self) -> None:
+        text = "https://maps.apple/p/Ab.Cd_Ef~Gh-12"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple/p/Ab.Cd_Ef~Gh-12"
+
+
+class TestAppleUnsupportedLink:
+    def test_maps_apple_root_path_is_unsupported(self) -> None:
+        text = "https://maps.apple/"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_without_any_path_is_unsupported(self) -> None:
+        text = "https://maps.apple"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_p_id_too_short_is_unsupported(self) -> None:
+        text = "https://maps.apple/p/abc"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_p_id_with_extra_trailing_segment_is_unsupported(self) -> None:
+        text = "https://maps.apple/p/AbCdEf12/extra"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_with_query_instead_of_p_path_is_unsupported(self) -> None:
+        text = "https://maps.apple/?ll=1,2"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_com_guides_is_unsupported(self) -> None:
+        text = "https://maps.apple.com/guides"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_com_guides_with_subpath_is_unsupported(self) -> None:
+        text = "https://maps.apple.com/guides/xyz"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_com_look_around_with_query_is_unsupported(self) -> None:
+        text = "https://maps.apple.com/look-around?id=1"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+    def test_maps_apple_com_imagecollection_is_unsupported(self) -> None:
+        text = "https://maps.apple.com/imagecollection/xyz"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "apple"
+
+
+class TestAppleFullUrl:
+    def test_maps_apple_com_query_ll_and_q_is_full_url(self) -> None:
+        text = "https://maps.apple.com/?ll=48.85,2.29&q=Cafe"
+
+        result = detect(text)
+
+        assert result.format == "full_url"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple.com/?ll=48.85,2.29&q=Cafe"
+
+    def test_maps_apple_com_place_path_is_full_url(self) -> None:
+        text = "https://maps.apple.com/place?auid=123"
+
+        result = detect(text)
+
+        assert result.format == "full_url"
+        assert result.provider == "apple"
+
+    def test_maps_apple_com_address_query_is_full_url(self) -> None:
+        text = "https://maps.apple.com/?address=1+Infinite+Loop"
+
+        result = detect(text)
+
+        assert result.format == "full_url"
+        assert result.provider == "apple"
+
+    def test_maps_apple_com_root_is_full_url(self) -> None:
+        text = "https://maps.apple.com/"
+
+        result = detect(text)
+
+        assert result.format == "full_url"
+        assert result.provider == "apple"
+
+
+class TestNotAppleMaps:
+    def test_www_apple_com_maps_is_no_link(self) -> None:
+        text = "https://www.apple.com/maps"
+
+        result = detect(text)
+
+        assert result.format == "no_link"
+        assert result.provider is None
+
+    def test_bare_apple_com_is_no_link(self) -> None:
+        text = "https://apple.com/"
+
+        result = detect(text)
+
+        assert result.format == "no_link"
+        assert result.provider is None
+
+    def test_unrelated_subdomain_of_maps_apple_is_no_link(self) -> None:
+        text = "https://foo.maps.apple/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "no_link"
+        assert result.provider is None
+
+    def test_unrelated_subdomain_www_maps_apple_com_is_no_link(self) -> None:
+        text = "https://www.maps.apple.com/?ll=1,2"
+
+        result = detect(text)
+
+        assert result.format == "no_link"
+        assert result.provider is None
+
+
+class TestGoogleProviderField:
+    def test_full_url_has_google_provider(self) -> None:
+        text = "https://www.google.com/maps/place/Eiffel+Tower/@48.8584,2.2945,17z"
+
+        result = detect(text)
+
+        assert result.format == "full_url"
+        assert result.provider == "google"
+
+    def test_short_link_has_google_provider(self) -> None:
+        text = "https://maps.app.goo.gl/abc123"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "google"
+
+    def test_legacy_unsupported_link_has_google_provider(self) -> None:
+        text = "https://goo.gl/maps/xyz"
+
+        result = detect(text)
+
+        assert result.format == "unsupported_link"
+        assert result.provider == "google"
+
+    def test_no_link_has_no_provider_and_no_raw_url(self) -> None:
+        result = detect("nothing to see here")
+
+        assert result.format == "no_link"
+        assert result.provider is None
+        assert result.raw_url is None
+
+
+class TestRawUrl:
+    def test_apple_short_link_trailing_dot_is_part_of_id_in_raw_url_only(self) -> None:
+        text = "https://maps.apple/p/Ab.Cd.Ef."
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple/p/Ab.Cd.Ef"
+        assert result.raw_url == "https://maps.apple/p/Ab.Cd.Ef."
+
+    def test_apple_short_link_trailing_paren_sets_raw_url(self) -> None:
+        text = "(https://maps.apple/p/AbCdEf12)"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple/p/AbCdEf12"
+        assert result.raw_url == "https://maps.apple/p/AbCdEf12)"
+
+    def test_google_short_link_trailing_dot_sets_raw_url(self) -> None:
+        text = "here you go: https://maps.app.goo.gl/xyz."
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "google"
+        assert result.url == "https://maps.app.goo.gl/xyz"
+        assert result.raw_url == "https://maps.app.goo.gl/xyz."
+
+    def test_google_short_link_trailing_paren_sets_raw_url(self) -> None:
+        text = "(see https://maps.app.goo.gl/xyz)"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "google"
+        assert result.url == "https://maps.app.goo.gl/xyz"
+        assert result.raw_url == "https://maps.app.goo.gl/xyz)"
+
+    def test_no_trailing_punctuation_means_raw_url_is_none(self) -> None:
+        text = "https://maps.app.goo.gl/abc123"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.url == "https://maps.app.goo.gl/abc123"
+        assert result.raw_url is None
+
+
+class TestIosShareMessage:
+    def test_ios_share_message_apple_short_link_on_its_own_line(self) -> None:
+        text = "Cafe de Flore\n172 Boulevard Saint-Germain, Paris\nhttps://maps.apple/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple/p/AbCdEf12"
+
+    def test_ios_share_message_link_at_end_of_sentence_with_period(self) -> None:
+        text = "Cafe de Flore\n172 Boulevard Saint-Germain, Paris\nSee it here: https://maps.apple/p/AbCdEf12."
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple/p/AbCdEf12"
+        assert result.raw_url == "https://maps.apple/p/AbCdEf12."
+
+
+class TestMixedProviders:
+    def test_apple_then_google_picks_apple_first(self) -> None:
+        text = "https://maps.apple/p/AbCdEf12 and also https://maps.app.goo.gl/abc123"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+
+    def test_google_then_apple_picks_google_first(self) -> None:
+        text = "https://maps.app.goo.gl/abc123 and also https://maps.apple/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "google"
+
+    def test_non_maps_url_then_apple_still_finds_apple(self) -> None:
+        text = "https://example.com then https://maps.apple/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "short_link"
+        assert result.provider == "apple"
+
+
+class TestMalformedAppleCandidateDoesNotCrash:
+    def test_unclosed_ipv6_bracket_before_apple_host_does_not_raise(self) -> None:
+        text = "http://[maps.apple/p/AbCdEf12"
+
+        result = detect(text)
+
+        assert result.format == "no_link"
+        assert result.provider is None
+
+    def test_malformed_candidate_before_valid_apple_full_url_still_finds_it(self) -> None:
+        text = "http://[maps.apple/p/AbCdEf12 then https://maps.apple.com/?ll=1,2"
+
+        result = detect(text)
+
+        assert result.format == "full_url"
+        assert result.provider == "apple"
+        assert result.url == "https://maps.apple.com/?ll=1,2"

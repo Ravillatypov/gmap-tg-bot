@@ -3,7 +3,9 @@
 from dataclasses import dataclass
 from typing import Literal
 
-ResolveErrorKind = Literal["not_a_link", "unsupported_format", "resolve_failed"]
+ResolveErrorKind = Literal["not_a_link", "unsupported_format", "resolve_failed", "place_not_found"]
+
+Provider = Literal["google", "apple"]
 
 
 @dataclass
@@ -13,6 +15,8 @@ class ResolvedPoint:
     title: str | None
     address: str | None
     source_url: str
+    provider: Provider = "google"
+    point_source: Literal["link", "link_weak", "place_page", "geocoded"] = "link"
 
 
 @dataclass
