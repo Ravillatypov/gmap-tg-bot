@@ -41,6 +41,7 @@ from aiogram.types import Chat, InlineKeyboardMarkup, Message, Sticker, Update
 
 from bot.models import ResolvedPoint, ResolveError
 from bot.observability import JsonLogFormatter
+from bot.replies import texts
 from bot.replies.texts import NO_LINK_TEXT, RESOLVE_FAILED_TEXT, UNSUPPORTED_FORMAT_TEXT
 
 # aiogram validates the token shape (digits ":" alnum) even though no request is ever sent.
@@ -198,6 +199,8 @@ async def test_resolved_point_without_title_sends_location(monkeypatch):
         ("unsupported_format", UNSUPPORTED_FORMAT_TEXT),
         ("resolve_failed", RESOLVE_FAILED_TEXT),
         ("not_a_link", NO_LINK_TEXT),
+        # Looked up lazily so a missing constant fails this case, not the whole module at collection.
+        ("place_not_found", getattr(texts, "PLACE_NOT_FOUND_TEXT", "<PLACE_NOT_FOUND_TEXT missing>")),
     ],
 )
 async def test_resolve_error_kind_sends_matching_text(monkeypatch, error_kind, expected_text):
@@ -473,3 +476,294 @@ async def test_long_text_with_link_in_tail_resolves_normally(monkeypatch):
     assert venue.title == "Cafe Test"
     assert venue.address == ""
     assert isinstance(venue.reply_markup, InlineKeyboardMarkup)
+
+
+# ---------------------------------------------------------------------------
+# 12. I2 s3: point_source in {geocoded, link_weak} -> venue with the check-point line.
+# ---------------------------------------------------------------------------
+
+
+async def _feed_resolved(monkeypatch, resolved: ResolvedPoint, text: str = "https://maps.app.goo.gl/abc123") -> AsyncMock:
+    message_module = _fresh_message_module()
+    dp = _build_dispatcher(message_module)
+    bot = Bot(token=PLACEHOLDER_TOKEN)
+
+    sent = AsyncMock()
+    monkeypatch.setattr(Bot, "__call__", sent)
+
+    async def fake_resolve(text, settings):
+        return resolved
+
+    monkeypatch.setattr(message_module, "resolve", fake_resolve)
+
+    await dp.feed_update(bot, _build_update(_build_message(text=text)))
+    return sent
+
+
+async def test_geocoded_point_with_title_and_address_sends_venue_with_check_point_mark(monkeypatch):
+    resolved = ResolvedPoint(
+        lat=59.4372,
+        lng=24.7454,
+        title="Some Cafe",
+        address="1 Example St, Tallinn",
+        source_url="https://maps.apple.com/?address=1+Example+St",
+        provider="apple",
+        point_source="geocoded",
+    )
+
+    sent = await _feed_resolved(monkeypatch, resolved, "https://maps.apple.com/?address=1+Example+St")
+
+    assert _sent_calls_of_type(sent, SendLocation) == []
+    venue_calls = _sent_calls_of_type(sent, SendVenue)
+    assert len(venue_calls) == 1
+    venue = venue_calls[0]
+    assert venue.latitude == resolved.lat
+    assert venue.longitude == resolved.lng
+    assert venue.title == resolved.title
+    assert venue.address.startswith(texts.CHECK_POINT_MARK)
+    assert resolved.address in venue.address
+    assert isinstance(venue.reply_markup, InlineKeyboardMarkup)
+    assert [len(row) for row in venue.reply_markup.inline_keyboard] == [1, 1, 1]
+
+
+async def test_link_weak_point_without_title_and_address_sends_venue_titled_with_mark(monkeypatch):
+    resolved = ResolvedPoint(
+        lat=1.5,
+        lng=2.5,
+        title=None,
+        address=None,
+        source_url="https://maps.apple.com/?sll=1.5,2.5",
+        provider="apple",
+        point_source="link_weak",
+    )
+
+    sent = await _feed_resolved(monkeypatch, resolved, "https://maps.apple.com/?sll=1.5,2.5")
+
+    assert _sent_calls_of_type(sent, SendLocation) == []
+    venue_calls = _sent_calls_of_type(sent, SendVenue)
+    assert len(venue_calls) == 1
+    venue = venue_calls[0]
+    assert venue.title == texts.CHECK_POINT_MARK
+    assert venue.address.startswith(texts.CHECK_POINT_MARK)
+    assert venue.address.strip() == texts.CHECK_POINT_MARK
+    assert isinstance(venue.reply_markup, InlineKeyboardMarkup)
+    assert [len(row) for row in venue.reply_markup.inline_keyboard] == [1, 1, 1]
+
+
+async def test_geocoded_point_without_address_has_exactly_the_mark_as_address(monkeypatch):
+    resolved = ResolvedPoint(
+        lat=3.0,
+        lng=4.0,
+        title="Named Place",
+        address=None,
+        source_url="https://maps.apple.com/?q=x",
+        provider="apple",
+        point_source="geocoded",
+    )
+
+    sent = await _feed_resolved(monkeypatch, resolved, "https://maps.apple.com/?q=x")
+
+    venue_calls = _sent_calls_of_type(sent, SendVenue)
+    assert len(venue_calls) == 1
+    assert venue_calls[0].title == "Named Place"
+    assert venue_calls[0].address == texts.CHECK_POINT_MARK
+
+
+async def test_link_weak_point_with_address_keeps_address_after_the_mark(monkeypatch):
+    resolved = ResolvedPoint(
+        lat=5.0,
+        lng=6.0,
+        title=None,
+        address="9 Weak Rd",
+        source_url="https://maps.apple.com/?sll=5,6",
+        provider="apple",
+        point_source="link_weak",
+    )
+
+    sent = await _feed_resolved(monkeypatch, resolved, "https://maps.apple.com/?sll=5,6")
+
+    venue = _sent_calls_of_type(sent, SendVenue)[0]
+    assert venue.title == texts.CHECK_POINT_MARK
+    assert venue.address.startswith(texts.CHECK_POINT_MARK)
+    assert "9 Weak Rd" in venue.address
+
+
+@pytest.mark.parametrize("point_source", ["link", "place_page"])
+async def test_trusted_point_without_title_still_sends_location_without_mark(monkeypatch, point_source):
+    resolved = ResolvedPoint(
+        lat=7.0,
+        lng=8.0,
+        title=None,
+        address=None,
+        source_url="https://maps.app.goo.gl/trusted",
+        point_source=point_source,
+    )
+
+    sent = await _feed_resolved(monkeypatch, resolved)
+
+    assert _sent_calls_of_type(sent, SendVenue) == []
+    location_calls = _sent_calls_of_type(sent, SendLocation)
+    assert len(location_calls) == 1
+    assert location_calls[0].latitude == resolved.lat
+    assert location_calls[0].longitude == resolved.lng
+
+
+@pytest.mark.parametrize("point_source", ["link", "place_page"])
+async def test_trusted_point_with_title_sends_venue_without_mark(monkeypatch, point_source):
+    resolved = ResolvedPoint(
+        lat=7.0,
+        lng=8.0,
+        title="Trusted Cafe",
+        address="2 Trusted St",
+        source_url="https://maps.app.goo.gl/trusted",
+        point_source=point_source,
+    )
+
+    sent = await _feed_resolved(monkeypatch, resolved)
+
+    venue_calls = _sent_calls_of_type(sent, SendVenue)
+    assert len(venue_calls) == 1
+    assert venue_calls[0].title == "Trusted Cafe"
+    assert venue_calls[0].address == "2 Trusted St"
+    assert texts.CHECK_POINT_MARK not in venue_calls[0].address
+
+
+async def test_google_point_with_default_point_source_has_no_check_point_mark(monkeypatch):
+    # Google regression: a Places-fallback point keeps the default point_source="link".
+    resolved = ResolvedPoint(
+        lat=9.0,
+        lng=10.0,
+        title="Google Place",
+        address="3 Google Way",
+        source_url="https://maps.app.goo.gl/g",
+    )
+    assert resolved.point_source == "link"
+
+    sent = await _feed_resolved(monkeypatch, resolved)
+
+    venue = _sent_calls_of_type(sent, SendVenue)[0]
+    assert venue.title == "Google Place"
+    assert venue.address == "3 Google Way"
+
+
+# ---------------------------------------------------------------------------
+# 13. I2 s4: provider / point_source in the link_received / link_resolved log events.
+# ---------------------------------------------------------------------------
+
+
+async def _feed_and_capture_events(monkeypatch, result, text: str) -> list[dict]:
+    message_module = _fresh_message_module()
+    dp = _build_dispatcher(message_module)
+    bot = Bot(token=PLACEHOLDER_TOKEN)
+
+    monkeypatch.setattr(Bot, "__call__", AsyncMock())
+
+    async def fake_resolve(text, settings):
+        return result
+
+    monkeypatch.setattr(message_module, "resolve", fake_resolve)
+
+    stream = io.StringIO()
+    handler = logging.StreamHandler(stream)
+    handler.setFormatter(JsonLogFormatter())
+    logger = logging.getLogger("bot.handlers.message")
+    previous_level = logger.level
+    logger.addHandler(handler)
+    logger.setLevel(logging.INFO)
+    try:
+        await dp.feed_update(bot, _build_update(_build_message(text=text)))
+    finally:
+        logger.removeHandler(handler)
+        logger.setLevel(previous_level)
+
+    raw_output = stream.getvalue()
+    assert text not in raw_output  # privacy: the raw message never reaches the log
+    return [json.loads(line) for line in raw_output.splitlines() if line.strip()]
+
+
+def _event(events: list[dict], name: str) -> dict:
+    matching = [e for e in events if e.get("event") == name]
+    assert len(matching) == 1
+    return matching[0]
+
+
+async def test_google_link_logs_provider_google_on_both_events(monkeypatch):
+    resolved = ResolvedPoint(lat=1.0, lng=2.0, title="Cafe", address="Addr", source_url="https://maps.app.goo.gl/PRIV456")
+
+    events = await _feed_and_capture_events(monkeypatch, resolved, "https://maps.app.goo.gl/PRIV456")
+
+    received = _event(events, "link_received")
+    assert received["provider"] == "google"
+    assert received["format"] == "short_link"
+
+    logged = _event(events, "link_resolved")
+    assert {"format", "provider", "outcome", "point_source", "latency_ms", "kind"}.issubset(logged.keys())
+    assert logged["provider"] == "google"
+    assert logged["format"] == "short_link"
+    assert logged["outcome"] == "success"
+    assert logged["point_source"] == "link"
+    assert logged["kind"] == "venue"
+
+
+async def test_apple_link_logs_provider_apple_and_point_source_of_result(monkeypatch):
+    resolved = ResolvedPoint(
+        lat=1.0,
+        lng=2.0,
+        title=None,
+        address="Addr",
+        source_url="https://maps.apple.com/?address=PRIV",
+        provider="apple",
+        point_source="geocoded",
+    )
+
+    events = await _feed_and_capture_events(monkeypatch, resolved, "https://maps.apple.com/?address=PRIV")
+
+    assert _event(events, "link_received")["provider"] == "apple"
+    logged = _event(events, "link_resolved")
+    assert logged["provider"] == "apple"
+    assert logged["outcome"] == "success"
+    assert logged["point_source"] == "geocoded"
+    assert logged["kind"] == "venue"
+
+
+@pytest.mark.parametrize("point_source", ["link", "link_weak", "place_page", "geocoded"])
+async def test_link_resolved_point_source_mirrors_result(monkeypatch, point_source):
+    resolved = ResolvedPoint(
+        lat=1.0,
+        lng=2.0,
+        title=None,
+        address=None,
+        source_url="https://maps.apple.com/?ll=1,2",
+        provider="apple",
+        point_source=point_source,
+    )
+
+    events = await _feed_and_capture_events(monkeypatch, resolved, "https://maps.apple.com/?ll=1,2")
+
+    assert _event(events, "link_resolved")["point_source"] == point_source
+
+
+@pytest.mark.parametrize("error_kind", ["unsupported_format", "resolve_failed", "place_not_found"])
+async def test_resolve_error_logs_null_point_source_and_kind(monkeypatch, error_kind):
+    events = await _feed_and_capture_events(monkeypatch, ResolveError(error_kind), "https://maps.apple.com/?address=PRIVERR")
+
+    logged = _event(events, "link_resolved")
+    assert logged["provider"] == "apple"
+    assert logged["outcome"] == error_kind
+    assert logged["point_source"] is None
+    assert logged["kind"] is None
+    assert isinstance(logged["latency_ms"], (int, float))
+
+
+async def test_no_link_logs_provider_null(monkeypatch):
+    events = await _feed_and_capture_events(monkeypatch, ResolveError("not_a_link"), "just some words, no link")
+
+    received = _event(events, "link_received")
+    assert received["format"] == "no_link"
+    assert "provider" in received
+    assert received["provider"] is None
+
+    logged = _event(events, "link_resolved")
+    assert logged["provider"] is None
+    assert logged["outcome"] == "not_a_link"
+    assert logged["point_source"] is None
