@@ -27,6 +27,9 @@ turn every test in this file into a single collection error instead of clear,
 individual ``ImportError`` failures per test.
 """
 
+import asyncio
+import time
+
 import httpx
 import pytest
 import respx
@@ -34,6 +37,7 @@ import respx
 import bot.resolver as resolver_module
 from bot.config import Settings
 from bot.models import ResolvedPoint, ResolveError
+from bot.resolver.apple_parser import AppleParse
 from bot.resolver.url_parser import parse_full_url
 
 PLACEHOLDER_TOKEN = "test-token-placeholder"  # nosec - not a real secret
@@ -277,3 +281,332 @@ class TestRedirectLevelFailureNeverAttemptsFallback:
 
         assert result == ResolveError("resolve_failed")
         assert fallback_calls == [], "fallback must not be attempted on a redirect-level failure"
+
+
+# ---------------------------------------------------------------------------
+# GTG-011: dispatcher by (provider, format) + overall RESOLVE_DEADLINE
+# ---------------------------------------------------------------------------
+
+APPLE_LL = (41.7151, 44.8271)
+
+
+def _install_follow_redirect_spy(monkeypatch: pytest.MonkeyPatch) -> list[str]:
+    """Replace ``bot.resolver.follow_redirect`` with a recorder; any call is a test failure signal."""
+    calls: list[str] = []
+
+    async def _spy(url: str, settings: Settings) -> ResolveError:
+        calls.append(url)
+        return ResolveError("resolve_failed")
+
+    monkeypatch.setattr(resolver_module, "follow_redirect", _spy)
+    return calls
+
+
+class TestResolveDeadline:
+    """The whole resolve() path runs under asyncio.timeout(settings.resolve_deadline);
+    a timeout collapses to ResolveError('resolve_failed') and never propagates."""
+
+    @respx.mock
+    async def test_slow_google_short_link_hits_deadline_and_returns_resolve_failed(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        async def _slow_follow_redirect(url: str, settings: Settings) -> str:
+            await asyncio.sleep(1)
+            # Would be a perfectly valid point if the deadline did not cut the call short.
+            return FINAL_URL_WITH_COORDS
+
+        monkeypatch.setattr(resolver_module, "follow_redirect", _slow_follow_redirect)
+
+        from bot.resolver import resolve
+
+        started = time.monotonic()
+        result = await resolve(SHORT_URL, make_settings(RESOLVE_DEADLINE=0.05))
+        elapsed = time.monotonic() - started
+
+        assert result == ResolveError("resolve_failed")
+        assert elapsed < 0.6, "resolve() must be cut off by the deadline, not wait for the slow call"
+
+    @respx.mock
+    async def test_fast_google_short_link_within_deadline_is_unaffected(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def _fast_follow_redirect(url: str, settings: Settings) -> str:
+            await asyncio.sleep(0)
+            return FINAL_URL_WITH_COORDS
+
+        monkeypatch.setattr(resolver_module, "follow_redirect", _fast_follow_redirect)
+
+        from bot.resolver import resolve
+
+        result = await resolve(SHORT_URL, make_settings(RESOLVE_DEADLINE=5))
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.lat == pytest.approx(59.4372)
+
+    @respx.mock
+    async def test_timeout_error_raised_inside_the_branch_maps_to_resolve_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def _raising_follow_redirect(url: str, settings: Settings) -> str:
+            raise TimeoutError
+
+        monkeypatch.setattr(resolver_module, "follow_redirect", _raising_follow_redirect)
+
+        from bot.resolver import resolve
+
+        result = await resolve(SHORT_URL, settings_without_key())
+
+        assert result == ResolveError("resolve_failed")
+
+    @respx.mock
+    async def test_slow_places_fallback_hits_deadline_and_returns_resolve_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        async def _redirect_to_no_coords(url: str, settings: Settings) -> str:
+            return FINAL_URL_NO_COORDS
+
+        async def _slow_places(text_query: str, source_url: str, settings: Settings) -> ResolvedPoint:
+            await asyncio.sleep(1)
+            return ResolvedPoint(lat=1.0, lng=2.0, title=None, address=None, source_url=source_url)
+
+        monkeypatch.setattr(resolver_module, "follow_redirect", _redirect_to_no_coords)
+        monkeypatch.setattr(resolver_module, "resolve_via_places", _slow_places)
+
+        from bot.resolver import resolve
+
+        result = await resolve(SHORT_URL, make_settings(GOOGLE_MAPS_API_KEY=API_KEY, RESOLVE_DEADLINE=0.05))
+
+        assert result == ResolveError("resolve_failed")
+
+
+class TestAppleFullUrlLink:
+    """Apple full_url with strong coordinates -> ResolvedPoint(provider='apple', point_source='link'), no network."""
+
+    @respx.mock
+    async def test_ll_and_q_name_gives_venue_titled_with_q(self) -> None:
+        from bot.resolver import resolve
+
+        url = "https://maps.apple.com/?ll=41.7151,44.8271&q=Cafe"
+
+        result = await resolve(url, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.lat == pytest.approx(APPLE_LL[0])
+        assert result.lng == pytest.approx(APPLE_LL[1])
+        assert result.title == "Cafe"
+        assert result.provider == "apple"
+        assert result.point_source == "link"
+        assert result.source_url == url
+
+    @respx.mock
+    async def test_ll_with_name_and_address_keeps_both(self) -> None:
+        from bot.resolver import resolve
+
+        url = "https://maps.apple.com/?ll=41.7151,44.8271&name=X&address=Y"
+
+        result = await resolve(url, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.title == "X"
+        assert result.address == "Y"
+        assert result.provider == "apple"
+        assert result.point_source == "link"
+        assert result.source_url == url
+
+    @respx.mock
+    async def test_name_param_wins_over_q_for_title(self) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271&name=Named&q=Other", settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.title == "Named"
+
+    @respx.mock
+    async def test_ll_with_address_still_resolves_as_link_not_geocode(self) -> None:
+        """Strategy 'link' has priority over 'geocode' when both strong coords and address are present."""
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271&address=Rustaveli+Ave", settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.point_source == "link"
+        assert result.address == "Rustaveli Ave"
+
+    @respx.mock
+    async def test_coordinates_only_link_has_no_title_or_address(self) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.title is None
+        assert result.address is None
+        assert result.point_source == "link"
+
+    @respx.mock
+    async def test_q_holding_coordinates_resolves_without_using_them_as_title(self) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?q=41.7151,44.8271", settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.lat == pytest.approx(APPLE_LL[0])
+        assert result.lng == pytest.approx(APPLE_LL[1])
+        assert result.title is None
+        assert result.point_source == "link"
+
+    @respx.mock
+    async def test_link_resolution_does_not_touch_network_or_google_pipeline(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        redirect_calls = _install_follow_redirect_spy(monkeypatch)
+        places_calls = _install_never_call_spy(monkeypatch)
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271&q=Cafe", settings_with_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert redirect_calls == []
+        assert places_calls == []
+
+
+class TestAppleFullUrlLinkWeak:
+    """Apple full_url with only a weak hint (sll) -> point_source='link_weak'."""
+
+    @respx.mock
+    async def test_sll_only_gives_link_weak_point(self) -> None:
+        from bot.resolver import resolve
+
+        url = "https://maps.apple.com/?sll=41.7151,44.8271"
+
+        result = await resolve(url, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.lat == pytest.approx(APPLE_LL[0])
+        assert result.lng == pytest.approx(APPLE_LL[1])
+        assert result.provider == "apple"
+        assert result.point_source == "link_weak"
+        assert result.source_url == url
+
+
+class TestAppleFullUrlUnsupportedOrNotYetImplemented:
+    """unsupported / parser error / place_page / geocode all collapse to unsupported_format (no crash)."""
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://maps.apple.com/?auid=12345678901234567",  # place_page: not implemented until GTG-013
+            "https://maps.apple.com/?address=Rustaveli+Ave+12,+Tbilisi",  # geocode: not implemented until GTG-014
+            "https://maps.apple.com/?q=Cafe",  # geocode via query text
+            "https://maps.apple.com/?ll=95.0,10.0&name=X",  # out-of-range coords + title only: no usable data
+            "https://maps.apple.com/?t=m",  # nothing usable at all
+            "https://maps.apple.com/",  # bare host
+        ],
+    )
+    async def test_returns_unsupported_format(self, url: str) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve(url, settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+    @respx.mock
+    async def test_out_of_range_strong_coordinates_are_not_resolved_as_link(self) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=95.0,10.0", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+    @respx.mock
+    async def test_parser_error_maps_to_unsupported_format(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(resolver_module, "parse_apple_url", lambda url: ResolveError("resolve_failed"))
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+    @respx.mock
+    async def test_unsupported_strategy_maps_to_unsupported_format(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        """choose_strategy is imported by name and consulted: 'unsupported' wins even if coords parsed."""
+        monkeypatch.setattr(resolver_module, "choose_strategy", lambda p: "unsupported")
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+    @respx.mock
+    @pytest.mark.parametrize("strategy", ["place_page", "geocode"])
+    async def test_not_yet_implemented_strategies_map_to_unsupported_format(
+        self, monkeypatch: pytest.MonkeyPatch, strategy: str
+    ) -> None:
+        seen: list[AppleParse] = []
+
+        def _choose(p: AppleParse) -> str:
+            seen.append(p)
+            return strategy
+
+        monkeypatch.setattr(resolver_module, "choose_strategy", _choose)
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+        assert len(seen) == 1, "choose_strategy must be consulted with the parsed AppleParse"
+
+    @respx.mock
+    async def test_unsupported_apple_path_is_unsupported_format(self) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/guides?ll=41.7151,44.8271", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+
+class TestAppleShortLinkNotYetSupported:
+    """Apple short_link (GTG-012) -> unsupported_format with zero network activity."""
+
+    SHORT = "https://maps.apple/p/AbCdEf123456"
+
+    @respx.mock
+    async def test_returns_unsupported_format_without_following_redirects(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        redirect_calls = _install_follow_redirect_spy(monkeypatch)
+        places_calls = _install_never_call_spy(monkeypatch)
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.SHORT, settings_with_key())
+
+        assert result == ResolveError("unsupported_format")
+        assert redirect_calls == []
+        assert places_calls == []
+
+    @respx.mock
+    async def test_real_follow_redirect_is_not_reached(self) -> None:
+        """No respx routes registered: a real follow_redirect would fail with resolve_failed, not unsupported_format."""
+        from bot.resolver import resolve
+
+        result = await resolve(f"look {self.SHORT} here", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+
+class TestResolveNeverRaises:
+    @respx.mock
+    @pytest.mark.parametrize(
+        "text",
+        [
+            "no link at all",
+            "https://goo.gl/maps/abcDEF123",
+            "https://maps.apple.com/?ll=41.7151,44.8271&q=Cafe",
+            "https://maps.apple.com/?auid=12345678901234567",
+            "https://maps.apple/p/AbCdEf123456",
+            "https://maps.apple/whatever",
+        ],
+    )
+    async def test_returns_result_or_error_for_every_input_kind(self, text: str) -> None:
+        from bot.resolver import resolve
+
+        result = await resolve(text, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint | ResolveError)

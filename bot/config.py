@@ -24,6 +24,7 @@ class Settings(BaseSettings):
     google_maps_api_key: str | None = Field(default=None, alias="GOOGLE_MAPS_API_KEY")
     log_level: str = Field(default="INFO", alias="LOG_LEVEL")
     http_timeout: float = Field(default=6, alias="HTTP_TIMEOUT")
+    resolve_deadline: float = Field(default=8, alias="RESOLVE_DEADLINE")
 
     @field_validator("google_maps_api_key", mode="before")
     @classmethod

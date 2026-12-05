@@ -26,6 +26,7 @@ def test_settings_with_valid_token_sets_expected_defaults(monkeypatch):
     monkeypatch.delenv("GOOGLE_MAPS_API_KEY", raising=False)
     monkeypatch.delenv("LOG_LEVEL", raising=False)
     monkeypatch.delenv("HTTP_TIMEOUT", raising=False)
+    monkeypatch.delenv("RESOLVE_DEADLINE", raising=False)
     monkeypatch.setenv("TELEGRAM_BOT_TOKEN", PLACEHOLDER_TOKEN)
 
     from bot.config import Settings
@@ -101,3 +102,29 @@ def test_import_bot_config_without_env_file_does_not_raise():
     )
 
     assert result.returncode == 0, result.stderr
+
+
+def test_settings_resolve_deadline_defaults_to_eight_seconds(monkeypatch):
+    """GTG-011: RESOLVE_DEADLINE unset -> overall resolve deadline is 8 seconds."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", PLACEHOLDER_TOKEN)
+    monkeypatch.delenv("RESOLVE_DEADLINE", raising=False)
+
+    from bot.config import Settings
+
+    settings = Settings(_env_file=None)
+
+    assert settings.resolve_deadline == 8.0
+    assert isinstance(settings.resolve_deadline, float)
+
+
+def test_settings_env_overrides_resolve_deadline(monkeypatch):
+    """GTG-011: RESOLVE_DEADLINE env var is read and parsed to a float."""
+    monkeypatch.setenv("TELEGRAM_BOT_TOKEN", PLACEHOLDER_TOKEN)
+    monkeypatch.setenv("RESOLVE_DEADLINE", "2.5")
+
+    from bot.config import Settings
+
+    settings = Settings(_env_file=None)
+
+    assert settings.resolve_deadline == 2.5
+    assert isinstance(settings.resolve_deadline, float)
