@@ -258,6 +258,240 @@ class TestMissingOrUnparsableLocationFails:
         assert result.kind == "resolve_failed"
 
 
+class TestAppleProviderReachesComHostWithoutGettingIt:
+    """provider="apple" (task_001, GTG-012): a redirect from maps.apple onto
+    maps.apple.com is returned as the success value without ever issuing a GET
+    on maps.apple.com itself (spec.md "Contract and design" section 1)."""
+
+    APPLE_SHORT_URL = "https://maps.apple/p/AbCdEf123456"
+    APPLE_COM_URL = "https://maps.apple.com/place?coordinate=52.47,13.4&name=Cafe"
+
+    @respx.mock
+    async def test_redirect_to_maps_apple_com_is_returned_as_is(self) -> None:
+        respx.get(self.APPLE_SHORT_URL).mock(return_value=httpx.Response(301, headers={"Location": self.APPLE_COM_URL}))
+        # maps.apple.com is intentionally left unmocked: a GET on it would raise
+        # respx.AllMockedAssertionError, proving follow_redirect never issues it.
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert result == self.APPLE_COM_URL
+
+    @respx.mock
+    async def test_starting_url_already_on_maps_apple_com_costs_zero_requests(self) -> None:
+        # No respx routes registered at all: any request at all would raise
+        # respx.AllMockedAssertionError.
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_COM_URL, make_settings(), provider="apple")
+
+        assert result == self.APPLE_COM_URL
+
+    @respx.mock
+    async def test_route_on_maps_apple_com_has_zero_calls_even_when_mocked(self) -> None:
+        """Belt-and-braces version of the above: mock the forbidden host too and
+        assert directly on its call count, instead of relying only on respx's
+        default assert-all-mocked behavior."""
+        redirect_route = respx.get(self.APPLE_SHORT_URL).mock(
+            return_value=httpx.Response(301, headers={"Location": self.APPLE_COM_URL})
+        )
+        com_route = respx.get(self.APPLE_COM_URL).mock(return_value=httpx.Response(200, text="<html></html>"))
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert result == self.APPLE_COM_URL
+        assert redirect_route.call_count == 1
+        assert com_route.call_count == 0
+
+
+class TestAppleProviderSendsNoCookies:
+    APPLE_SHORT_URL = "https://maps.apple/p/AbCdEf123456"
+    APPLE_COM_URL = "https://maps.apple.com/place?coordinate=52.47,13.4"
+
+    @respx.mock
+    async def test_get_on_maps_apple_carries_no_cookie_header_at_all(self) -> None:
+        route = respx.get(self.APPLE_SHORT_URL).mock(return_value=httpx.Response(301, headers={"Location": self.APPLE_COM_URL}))
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert result == self.APPLE_COM_URL
+        sent_cookie = route.calls.last.request.headers.get("cookie", "")
+        assert sent_cookie == "", "apple provider must not send Google's CONSENT/SOCS cookies (or any others)"
+
+    @respx.mock
+    async def test_a_set_cookie_on_hop_one_is_not_replayed_on_hop_two(self) -> None:
+        """Regression for the cookie-jar-persists-across-hops finding: httpx's
+        AsyncClient(cookies=None) only means an empty *starting* jar, not "no
+        cookies ever" - it keeps accumulating Set-Cookie into client.cookies
+        across the client's lifetime unless the implementation clears it
+        before each hop. Two allowed maps.apple hosts in a row (maps.apple ->
+        maps.apple -> maps.apple.com) is the only shape that can expose this:
+        a single-hop chain can never replay anything."""
+        second_hop_url = "https://maps.apple/p/SecondHop654321"
+        first_route = respx.get(self.APPLE_SHORT_URL).mock(
+            return_value=httpx.Response(301, headers={"Location": second_hop_url, "Set-Cookie": "session=leaked; Path=/"})
+        )
+        second_route = respx.get(second_hop_url).mock(
+            return_value=httpx.Response(301, headers={"Location": self.APPLE_COM_URL})
+        )
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert result == self.APPLE_COM_URL
+        assert first_route.call_count == 1
+        assert second_route.call_count == 1
+        second_hop_cookie = second_route.calls.last.request.headers.get("cookie", "")
+        assert second_hop_cookie == "", "Set-Cookie from hop 1 must not be replayed on hop 2"
+
+
+class TestAppleProviderDisallowedHostFails:
+    @respx.mock
+    @pytest.mark.parametrize(
+        "url",
+        [
+            "https://evil.example/steal",
+            "https://foo.maps.apple.com/x",  # subdomain of maps.apple.com - exact match only, no suffix rule
+            "https://apple.com/maps",
+        ],
+    )
+    async def test_disallowed_start_host_fails_without_any_request(self, url: str) -> None:
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(url, make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+    @respx.mock
+    async def test_redirect_to_a_foreign_host_fails_without_contacting_it(self) -> None:
+        apple_short_url = "https://maps.apple/p/AbCdEf123456"
+        evil_url = "https://evil.example/steal"
+        respx.get(apple_short_url).mock(return_value=httpx.Response(301, headers={"Location": evil_url}))
+        # evil.example is intentionally left unmocked.
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(apple_short_url, make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+
+class TestAppleProviderErrorStatusFails:
+    APPLE_SHORT_URL = "https://maps.apple/p/AbCdEf123456"
+
+    @respx.mock
+    @pytest.mark.parametrize("status", [404, 500])
+    async def test_non_redirect_error_status_on_maps_apple_fails(self, status: int) -> None:
+        respx.get(self.APPLE_SHORT_URL).mock(return_value=httpx.Response(status, text="error"))
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+    @respx.mock
+    async def test_terminal_200_on_maps_apple_without_a_redirect_fails(self) -> None:
+        """Success is defined only as "reached maps.apple.com" - a terminal, non-
+        redirect, <400 response on maps.apple itself is not a success."""
+        respx.get(self.APPLE_SHORT_URL).mock(return_value=httpx.Response(200, text="<html></html>"))
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+
+class TestAppleProviderNetworkExceptionFails:
+    APPLE_SHORT_URL = "https://maps.apple/p/AbCdEf123456"
+
+    @respx.mock
+    @pytest.mark.parametrize("exc", [httpx.ConnectError("connection refused"), httpx.ReadTimeout("timed out")])
+    async def test_network_exception_or_timeout_fails(self, exc: Exception) -> None:
+        respx.get(self.APPLE_SHORT_URL).mock(side_effect=exc)
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+
+class TestAppleProviderExceedsMaxHopsFails:
+    HOPS = ["https://maps.apple/p/AbCdEf123456"] + [f"https://maps.apple/p/hop{i}aaaaa" for i in range(1, 7)]
+
+    @respx.mock(assert_all_called=False)
+    async def test_chain_of_redirects_on_maps_apple_exceeding_max_hops_fails(self) -> None:
+        for current_url, next_url in zip(self.HOPS, self.HOPS[1:]):
+            respx.get(current_url).mock(return_value=httpx.Response(301, headers={"Location": next_url}))
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.HOPS[0], make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+
+class TestAppleProviderMissingLocationFails:
+    APPLE_SHORT_URL = "https://maps.apple/p/AbCdEf123456"
+
+    @respx.mock
+    async def test_redirect_without_location_header_fails(self) -> None:
+        respx.get(self.APPLE_SHORT_URL).mock(return_value=httpx.Response(301))  # no Location header at all
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(self.APPLE_SHORT_URL, make_settings(), provider="apple")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+
+class TestExplicitGoogleProviderMatchesTheDefault:
+    """Regression guard (spec.md "Risks and test pointers"): follow_redirect's
+    two-provider refactor must not change a single byte of Google behavior -
+    an explicit provider="google" call behaves exactly like the no-argument
+    default (cookies sent, Google allowlist enforced), and the Apple host is
+    rejected under the Google allowlist."""
+
+    FINAL_URL = "https://www.google.com/maps/@59.4372,24.7454,17z"
+
+    @respx.mock
+    async def test_explicit_google_provider_sends_consent_cookies_and_resolves(self) -> None:
+        short_route = respx.get(SHORT_URL).mock(return_value=httpx.Response(302, headers={"Location": self.FINAL_URL}))
+        respx.get(self.FINAL_URL).mock(return_value=httpx.Response(200, text="<html></html>"))
+
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect(SHORT_URL, make_settings(), provider="google")
+
+        assert result == self.FINAL_URL
+        sent_cookie = short_route.calls.last.request.headers.get("cookie", "")
+        assert "CONSENT" in sent_cookie
+
+    @respx.mock
+    async def test_explicit_google_provider_rejects_the_apple_host(self) -> None:
+        from bot.resolver.shortlink import follow_redirect
+
+        result = await follow_redirect("https://maps.apple.com/place?coordinate=1.0,2.0", make_settings(), provider="google")
+
+        assert isinstance(result, ResolveError)
+        assert result.kind == "resolve_failed"
+
+
 class TestRelativeLocationIsJoinedAgainstCurrentUrl:
     """Edge case: a relative (path-absolute) Location must be resolved relative to
     the current hop's URL, not treated as invalid."""

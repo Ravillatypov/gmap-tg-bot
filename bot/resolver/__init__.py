@@ -29,8 +29,12 @@ Branches:
   ``"unsupported"``, a parser-level ``ResolveError``, or a not-yet-implemented
   strategy (``"place_page"``, ``"geocode"`` - GTG-013/014) all collapse to
   ``ResolveError("unsupported_format")``.
-- ``provider == "apple"``, ``short_link`` (GTG-012, not yet implemented) ->
-  ``ResolveError("unsupported_format")``, no network.
+- ``provider == "apple"``, ``short_link`` (task_001, GTG-012) ->
+  ``_resolve_apple_short_link()``: ``follow_redirect(provider="apple")`` to the
+  final ``maps.apple.com`` URL (with a single trailing-dot retry on
+  ``detected.raw_url`` if the first attempt fails), then the same
+  ``parse_apple_url`` -> ``choose_strategy`` pipeline as ``full_url``, on the
+  final URL.
 - Any other combination -> ``ResolveError("unsupported_format")`` (defensive
   branch, not a crash).
 
@@ -80,7 +84,7 @@ async def _dispatch(text: str, settings: Settings) -> ResolvedPoint | ResolveErr
     if detected.provider == "apple":
         if detected.format == "full_url":
             return _resolve_apple_full_url(detected)
-        return ResolveError("unsupported_format")  # short_link, GTG-012
+        return await _resolve_apple_short_link(detected, settings)
 
     return ResolveError("unsupported_format")  # defensive: unknown combination
 
@@ -109,9 +113,13 @@ async def _resolve_google(detected: DetectedLink, settings: Settings) -> Resolve
     return ResolveError("resolve_failed")
 
 
-def _resolve_apple_full_url(detected: DetectedLink) -> ResolvedPoint | ResolveError:
-    """Apple full_url (format 1, solution I2 seam s6): no network involved."""
-    parsed = parse_apple_url(detected.url)
+def _apple_point_from_url(url: str) -> ResolvedPoint | ResolveError:
+    """Shared tail of the Apple pipeline: parse + choose_strategy on ``url``,
+    building a ``ResolvedPoint`` with ``url`` as its source. Used by both
+    ``full_url`` (``url`` is the message's own link, no redirect happened) and
+    ``short_link`` (``url`` is the post-redirect final URL, task_001).
+    """
+    parsed = parse_apple_url(url)
     if isinstance(parsed, ResolveError):
         return ResolveError("unsupported_format")
 
@@ -127,7 +135,33 @@ def _resolve_apple_full_url(detected: DetectedLink) -> ResolvedPoint | ResolveEr
         lng=lng,
         title=title,
         address=parsed.address,
-        source_url=detected.url,
+        source_url=url,
         provider="apple",
         point_source=strategy,
     )
+
+
+def _resolve_apple_full_url(detected: DetectedLink) -> ResolvedPoint | ResolveError:
+    """Apple full_url (format 1, solution I2 seam s6): no network involved."""
+    return _apple_point_from_url(detected.url)
+
+
+async def _resolve_apple_short_link(detected: DetectedLink, settings: Settings) -> ResolvedPoint | ResolveError:
+    """Apple short_link (format 2, task_001/GTG-012): follow the redirect via
+    ``follow_redirect(provider="apple")``, with a single trailing-dot retry
+    driven by ``detected.raw_url`` (not HTTP status - spec.md §3 "Repeat of a
+    truncated id") when ``detect()``'s punctuation-stripping corrupted the
+    short id, then feed the final URL through the same
+    ``parse_apple_url`` -> ``choose_strategy`` pipeline as ``full_url``.
+    """
+    final = await follow_redirect(detected.url, settings, provider="apple")
+
+    retry_url = detected.url + "."
+    if isinstance(final, ResolveError) and detected.raw_url is not None and detected.raw_url.startswith(retry_url):
+        # Exactly one retry - its result (success or failure) is final.
+        final = await follow_redirect(retry_url, settings, provider="apple")
+
+    if isinstance(final, ResolveError):
+        return final
+
+    return _apple_point_from_url(final)

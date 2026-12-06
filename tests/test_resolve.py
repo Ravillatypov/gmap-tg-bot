@@ -563,32 +563,163 @@ class TestAppleFullUrlUnsupportedOrNotYetImplemented:
         assert result == ResolveError("unsupported_format")
 
 
-class TestAppleShortLinkNotYetSupported:
-    """Apple short_link (GTG-012) -> unsupported_format with zero network activity."""
+class TestAppleShortLinkRedirectResolvesToAVenue:
+    """Apple short_link (task_001, GTG-012): the dispatcher's short_link branch
+    now actually follows the redirect (provider="apple") and feeds the final
+    URL through the same parse_apple_url -> choose_strategy pipeline as
+    full_url (spec.md "Contract and design" section 2). Supersedes the former
+    TestAppleShortLinkNotYetSupported, which fixed the temporary
+    unsupported_format-without-network stub this task replaces."""
+
+    SHORT = "https://maps.apple/p/AbCdEf123456"
+    FINAL_STRONG = "https://maps.apple.com/place?coordinate=52.47,13.4&name=Cafe"
+
+    @respx.mock
+    async def test_strong_coordinate_redirect_gives_a_link_point_with_the_final_url_as_source(self) -> None:
+        respx.get(self.SHORT).mock(return_value=httpx.Response(301, headers={"Location": self.FINAL_STRONG}))
+        # maps.apple.com is intentionally left unmocked: follow_redirect must not GET it.
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.SHORT, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.provider == "apple"
+        assert result.point_source == "link"
+        assert result.lat == pytest.approx(52.47)
+        assert result.lng == pytest.approx(13.4)
+        assert result.title == "Cafe"
+        assert result.source_url == self.FINAL_STRONG
+
+    @respx.mock
+    async def test_weak_sll_redirect_gives_a_link_weak_point(self) -> None:
+        final = "https://maps.apple.com/place?sll=41.7151,44.8271"
+        respx.get(self.SHORT).mock(return_value=httpx.Response(301, headers={"Location": final}))
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.SHORT, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.provider == "apple"
+        assert result.point_source == "link_weak"
+        assert result.source_url == final
+
+    @respx.mock
+    async def test_final_url_with_only_a_place_id_is_unsupported_format(self) -> None:
+        final = "https://maps.apple.com/place?auid=12345678901234567"
+        respx.get(self.SHORT).mock(return_value=httpx.Response(301, headers={"Location": final}))
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.SHORT, settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+
+class TestAppleShortLinkRedirectFailureWithoutTrailingDot:
+    """No raw_url (detect()'s rstrip did not touch the id) -> exactly one
+    request is made, and the trailing-dot retry route is never contacted."""
 
     SHORT = "https://maps.apple/p/AbCdEf123456"
 
     @respx.mock
-    async def test_returns_unsupported_format_without_following_redirects(self, monkeypatch: pytest.MonkeyPatch) -> None:
-        redirect_calls = _install_follow_redirect_spy(monkeypatch)
-        places_calls = _install_never_call_spy(monkeypatch)
+    async def test_redirect_failure_returns_resolve_failed_with_a_single_request(self) -> None:
+        failing_route = respx.get(self.SHORT).mock(return_value=httpx.Response(404, text="not found"))
+        retry_route = respx.get(self.SHORT + ".").mock(
+            return_value=httpx.Response(301, headers={"Location": "https://maps.apple.com/place?coordinate=1.0,2.0"})
+        )
 
         from bot.resolver import resolve
 
-        result = await resolve(self.SHORT, settings_with_key())
+        result = await resolve(self.SHORT, settings_without_key())
 
-        assert result == ResolveError("unsupported_format")
-        assert redirect_calls == []
-        assert places_calls == []
+        assert result == ResolveError("resolve_failed")
+        assert failing_route.call_count == 1
+        assert retry_route.call_count == 0, "no raw_url -> the trailing-dot retry must never fire"
 
     @respx.mock
-    async def test_real_follow_redirect_is_not_reached(self) -> None:
-        """No respx routes registered: a real follow_redirect would fail with resolve_failed, not unsupported_format."""
+    async def test_raw_url_trimmed_by_a_non_dot_character_never_retries(self) -> None:
+        """detect()'s rstrip() can strip punctuation other than ".' (comma,
+        closing paren, etc.) into raw_url too. The retry guard is
+        ``raw_url.startswith(url + ".")`` specifically - not just "raw_url is
+        not None" - so a trailing comma must not trigger a retry on
+        ``url + "."``, a URL that was never actually in the message."""
+        url = self.SHORT
+        text = f"see {url}, ok"
+        first_route = respx.get(url).mock(return_value=httpx.Response(404, text="not found"))
+        retry_route = respx.get(url + ".").mock(
+            return_value=httpx.Response(301, headers={"Location": "https://maps.apple.com/place?coordinate=1.0,2.0"})
+        )
+
         from bot.resolver import resolve
 
-        result = await resolve(f"look {self.SHORT} here", settings_without_key())
+        result = await resolve(text, settings_without_key())
 
-        assert result == ResolveError("unsupported_format")
+        assert result == ResolveError("resolve_failed")
+        assert first_route.call_count == 1
+        assert retry_route.call_count == 0, "trailing comma, not a dot, must never trigger the trailing-dot retry"
+
+
+class TestAppleShortLinkTrailingDotRetry:
+    """detect() strips a trailing '.' id-punctuation character into raw_url;
+    resolve() must retry exactly once on url + "." when the first attempt
+    fails (spec.md §3; lesson 20260722-retry-loop-mock-must-model-replay: two
+    independent respx routes on two different URLs, not one disjoint happy
+    path reused for both requests)."""
+
+    URL_WITHOUT_DOT = "https://maps.apple/p/AbCdEf"
+    URL_WITH_DOT = "https://maps.apple/p/AbCdEf."
+    TEXT = f"check this out: {URL_WITH_DOT} thanks"
+    FINAL_STRONG = "https://maps.apple.com/place?coordinate=52.47,13.4&name=Cafe"
+
+    @respx.mock
+    async def test_retry_succeeds_after_the_first_attempt_is_404(self) -> None:
+        first_route = respx.get(self.URL_WITHOUT_DOT).mock(return_value=httpx.Response(404, text="not found"))
+        retry_route = respx.get(self.URL_WITH_DOT).mock(
+            return_value=httpx.Response(301, headers={"Location": self.FINAL_STRONG})
+        )
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.TEXT, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.provider == "apple"
+        assert result.point_source == "link"
+        assert result.source_url == self.FINAL_STRONG
+        assert first_route.call_count == 1
+        assert retry_route.call_count == 1
+
+    @respx.mock
+    async def test_retry_also_failing_returns_resolve_failed_with_exactly_two_requests(self) -> None:
+        first_route = respx.get(self.URL_WITHOUT_DOT).mock(return_value=httpx.Response(404, text="not found"))
+        retry_route = respx.get(self.URL_WITH_DOT).mock(return_value=httpx.Response(404, text="still not found"))
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.TEXT, settings_without_key())
+
+        assert result == ResolveError("resolve_failed")
+        assert first_route.call_count == 1
+        assert retry_route.call_count == 1
+
+    @respx.mock
+    async def test_no_retry_when_the_first_attempt_already_succeeds(self) -> None:
+        first_route = respx.get(self.URL_WITHOUT_DOT).mock(
+            return_value=httpx.Response(301, headers={"Location": self.FINAL_STRONG})
+        )
+        retry_route = respx.get(self.URL_WITH_DOT).mock(
+            return_value=httpx.Response(301, headers={"Location": self.FINAL_STRONG})
+        )
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.TEXT, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert first_route.call_count == 1
+        assert retry_route.call_count == 0, "first attempt already succeeded -> no trailing-dot retry"
 
 
 class TestResolveNeverRaises:
