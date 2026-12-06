@@ -26,9 +26,12 @@ Branches:
 - ``provider == "apple"``, ``full_url`` -> ``parse_apple_url()`` then
   ``choose_strategy()``: ``"link"``/``"link_weak"`` resolve to a
   ``ResolvedPoint(provider="apple", ...)`` without touching the network;
-  ``"unsupported"``, a parser-level ``ResolveError``, or a not-yet-implemented
-  strategy (``"place_page"``, ``"geocode"`` - GTG-013/014) all collapse to
-  ``ResolveError("unsupported_format")``.
+  ``"place_page"`` (task_001, GTG-013) dispatches to
+  ``apple_place_page.lookup()`` - a lookup-stage failure (missing meta,
+  network error) collapses to ``ResolveError("resolve_failed")``, not
+  ``"unsupported_format"`` (the strategy itself was recognized); ``"unsupported"``,
+  a parser-level ``ResolveError``, or the not-yet-implemented ``"geocode"``
+  strategy (GTG-014) collapse to ``ResolveError("unsupported_format")``.
 - ``provider == "apple"``, ``short_link`` (task_001, GTG-012) ->
   ``_resolve_apple_short_link()``: ``follow_redirect(provider="apple")`` to the
   final ``maps.apple.com`` URL (with a single trailing-dot retry on
@@ -38,10 +41,10 @@ Branches:
 - Any other combination -> ``ResolveError("unsupported_format")`` (defensive
   branch, not a crash).
 
-``resolve_via_places``, ``follow_redirect``, ``parse_apple_url`` and
-``choose_strategy`` are all imported by name (not via a qualified module
-reference) so tests can monkeypatch them directly on ``bot.resolver``, per
-spec.md §3's sketched contract.
+``resolve_via_places``, ``follow_redirect``, ``parse_apple_url``,
+``choose_strategy`` and ``lookup`` are all imported by name (not via a
+qualified module reference) so tests can monkeypatch them directly on
+``bot.resolver``, per spec.md §3's sketched contract.
 """
 
 import asyncio
@@ -49,6 +52,7 @@ import asyncio
 from bot.config import Settings
 from bot.models import ResolvedPoint, ResolveError
 from bot.resolver.apple_parser import choose_strategy, parse_apple_url
+from bot.resolver.apple_place_page import lookup
 from bot.resolver.detect import DetectedLink, detect
 from bot.resolver.resolve_api import resolve_via_places
 from bot.resolver.shortlink import follow_redirect
@@ -83,7 +87,7 @@ async def _dispatch(text: str, settings: Settings) -> ResolvedPoint | ResolveErr
         return await _resolve_google(detected, settings)
     if detected.provider == "apple":
         if detected.format == "full_url":
-            return _resolve_apple_full_url(detected)
+            return await _resolve_apple_full_url(detected, settings)
         return await _resolve_apple_short_link(detected, settings)
 
     return ResolveError("unsupported_format")  # defensive: unknown combination
@@ -113,7 +117,7 @@ async def _resolve_google(detected: DetectedLink, settings: Settings) -> Resolve
     return ResolveError("resolve_failed")
 
 
-def _apple_point_from_url(url: str) -> ResolvedPoint | ResolveError:
+async def _apple_point_from_url(url: str, settings: Settings) -> ResolvedPoint | ResolveError:
     """Shared tail of the Apple pipeline: parse + choose_strategy on ``url``,
     building a ``ResolvedPoint`` with ``url`` as its source. Used by both
     ``full_url`` (``url`` is the message's own link, no redirect happened) and
@@ -124,8 +128,12 @@ def _apple_point_from_url(url: str) -> ResolvedPoint | ResolveError:
         return ResolveError("unsupported_format")
 
     strategy = choose_strategy(parsed)
+
+    if strategy == "place_page":
+        return await lookup(parsed.place_ref, url, settings)
+
     if strategy not in ("link", "link_weak"):
-        # "unsupported", or not-yet-implemented "place_page"/"geocode" (GTG-013/014).
+        # "unsupported", or not-yet-implemented "geocode" (GTG-014).
         return ResolveError("unsupported_format")
 
     lat, lng = parsed.coords
@@ -141,9 +149,9 @@ def _apple_point_from_url(url: str) -> ResolvedPoint | ResolveError:
     )
 
 
-def _resolve_apple_full_url(detected: DetectedLink) -> ResolvedPoint | ResolveError:
-    """Apple full_url (format 1, solution I2 seam s6): no network involved."""
-    return _apple_point_from_url(detected.url)
+async def _resolve_apple_full_url(detected: DetectedLink, settings: Settings) -> ResolvedPoint | ResolveError:
+    """Apple full_url (format 1, solution I2 seam s6; place_page, task_001)."""
+    return await _apple_point_from_url(detected.url, settings)
 
 
 async def _resolve_apple_short_link(detected: DetectedLink, settings: Settings) -> ResolvedPoint | ResolveError:
@@ -164,4 +172,4 @@ async def _resolve_apple_short_link(detected: DetectedLink, settings: Settings) 
     if isinstance(final, ResolveError):
         return final
 
-    return _apple_point_from_url(final)
+    return await _apple_point_from_url(final, settings)

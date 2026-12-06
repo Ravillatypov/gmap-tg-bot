@@ -483,6 +483,60 @@ class TestAppleFullUrlLinkWeak:
         assert result.source_url == url
 
 
+class TestAppleFullUrlPlacePage:
+    """Apple full_url whose place_ref carries an id (auid) -> dispatches to
+    apple_place_page.lookup() for the place_page strategy (task_001, GTG-013).
+    A failure at the lookup stage (missing meta, network error) must still
+    collapse to resolve_failed, not unsupported_format - the strategy itself
+    was recognized, only the network step failed."""
+
+    URL = "https://maps.apple.com/place?auid=12345678901234567"
+    PLACE_PAGE_URL = "https://maps.apple.com/place"
+    PAGE_HTML = (
+        '<html><head>'
+        '<meta property="og:title" content="Cafe Riviera">'
+        '<meta property="place:location:latitude" content="41.7151">'
+        '<meta property="place:location:longitude" content="44.8271">'
+        "</head></html>"
+    )
+
+    @respx.mock
+    async def test_auid_only_full_url_resolves_via_place_page_lookup(self) -> None:
+        respx.get(self.PLACE_PAGE_URL).mock(return_value=httpx.Response(200, text=self.PAGE_HTML))
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.URL, settings_without_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.provider == "apple"
+        assert result.point_source == "place_page"
+        assert result.lat == pytest.approx(41.7151)
+        assert result.lng == pytest.approx(44.8271)
+        assert result.title == "Cafe Riviera"
+        assert result.source_url == self.URL
+
+    @respx.mock
+    async def test_missing_meta_is_resolve_failed_not_unsupported_format(self) -> None:
+        respx.get(self.PLACE_PAGE_URL).mock(return_value=httpx.Response(200, text="<html><head></head></html>"))
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.URL, settings_without_key())
+
+        assert result == ResolveError("resolve_failed")
+
+    @respx.mock
+    async def test_network_error_is_resolve_failed_not_unsupported_format(self) -> None:
+        respx.get(self.PLACE_PAGE_URL).mock(side_effect=httpx.ConnectError("connection refused"))
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.URL, settings_without_key())
+
+        assert result == ResolveError("resolve_failed")
+
+
 class TestAppleFullUrlUnsupportedOrNotYetImplemented:
     """unsupported / parser error / place_page / geocode all collapse to unsupported_format (no crash)."""
 
@@ -490,7 +544,6 @@ class TestAppleFullUrlUnsupportedOrNotYetImplemented:
     @pytest.mark.parametrize(
         "url",
         [
-            "https://maps.apple.com/?auid=12345678901234567",  # place_page: not implemented until GTG-013
             "https://maps.apple.com/?address=Rustaveli+Ave+12,+Tbilisi",  # geocode: not implemented until GTG-014
             "https://maps.apple.com/?q=Cafe",  # geocode via query text
             "https://maps.apple.com/?ll=95.0,10.0&name=X",  # out-of-range coords + title only: no usable data
@@ -535,7 +588,7 @@ class TestAppleFullUrlUnsupportedOrNotYetImplemented:
         assert result == ResolveError("unsupported_format")
 
     @respx.mock
-    @pytest.mark.parametrize("strategy", ["place_page", "geocode"])
+    @pytest.mark.parametrize("strategy", ["geocode"])
     async def test_not_yet_implemented_strategies_map_to_unsupported_format(
         self, monkeypatch: pytest.MonkeyPatch, strategy: str
     ) -> None:
@@ -606,15 +659,38 @@ class TestAppleShortLinkRedirectResolvesToAVenue:
         assert result.source_url == final
 
     @respx.mock
-    async def test_final_url_with_only_a_place_id_is_unsupported_format(self) -> None:
+    async def test_final_url_with_only_a_place_id_resolves_via_place_page_lookup(self) -> None:
+        """Full round-trip (task_001): the redirect lands on an id-only
+        maps.apple.com/place URL, which choose_strategy maps to "place_page",
+        which dispatches to a (respx-mocked) apple_place_page.lookup() call -
+        the same source_url pattern already established for link/link_weak in
+        this class, now carried through the network-backed strategy too."""
         final = "https://maps.apple.com/place?auid=12345678901234567"
         respx.get(self.SHORT).mock(return_value=httpx.Response(301, headers={"Location": final}))
+        respx.get("https://maps.apple.com/place").mock(
+            return_value=httpx.Response(
+                200,
+                text=(
+                    '<html><head>'
+                    '<meta property="og:title" content="Cafe Riviera">'
+                    '<meta property="place:location:latitude" content="41.7151">'
+                    '<meta property="place:location:longitude" content="44.8271">'
+                    "</head></html>"
+                ),
+            )
+        )
 
         from bot.resolver import resolve
 
         result = await resolve(self.SHORT, settings_without_key())
 
-        assert result == ResolveError("unsupported_format")
+        assert isinstance(result, ResolvedPoint)
+        assert result.provider == "apple"
+        assert result.point_source == "place_page"
+        assert result.lat == pytest.approx(41.7151)
+        assert result.lng == pytest.approx(44.8271)
+        assert result.title == "Cafe Riviera"
+        assert result.source_url == final
 
 
 class TestAppleShortLinkRedirectFailureWithoutTrailingDot:
