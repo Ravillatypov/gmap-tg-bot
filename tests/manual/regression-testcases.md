@@ -143,9 +143,10 @@ character for character, when verifying).
 
 | # | Input | Expected screen | Expected bot reply (verbatim) |
 |---|---|---|---|
-| NEG-01 | A **broken or expired** Google Maps link (full URL or short link that no longer resolves — e.g. a `maps.app.goo.gl` link you know has expired, or a mangled full URL) | S-2/B (`resolve_failed`) | `Couldn't read that Google Maps link.`<br>`It may be broken or expired — send it`<br>`again, or send a different one.` |
-| NEG-02 | A **non-Maps link**, or a Maps-hostname link in an unsupported legacy format (e.g. `https://goo.gl/maps/...`, or any other `https://` URL that is not Google Maps) | S-2/A (`unsupported_format`) | `Can't open this link yet.`<br>`Supported: Google Maps links and`<br>`maps.app.goo.gl short links.`<br>`Send one of those.` |
-| NEG-03 | **Plain text with no link at all** (e.g. "let's meet at the usual place") | S-4 (`not_a_link`) | `No Google Maps link found.`<br>`Paste a link (full or maps.app.goo.gl)`<br>`and I'll turn it into a point.` |
+| NEG-01 | A **broken or expired** Google Maps link (full URL or short link that no longer resolves — e.g. a `maps.app.goo.gl` link you know has expired, or a mangled full URL) | S-2/B (`resolve_failed`) | `Couldn't read that map link.`<br>`It may be broken or expired — send it`<br>`again, or send a different one.` |
+| NEG-02 | A Maps-hostname link the bot recognizes but doesn't support (e.g. a legacy `https://goo.gl/maps/...` short link, or an Apple `/guides`, `/look-around`, `/imagecollection` link) | S-2/A (`unsupported_format`) | `Can't open this link yet.`<br>`Supported: Google Maps links,`<br>`maps.app.goo.gl short links, and Apple Maps links.`<br>`Send one of those.` |
+| NEG-03 | **Plain text with no link at all** (e.g. "let's meet at the usual place") | S-4 (`not_a_link`) | `No Google Maps or Apple Maps link found.`<br>`Paste a link (full or maps.app.goo.gl)`<br>`and I'll turn it into a point.` |
+| NEG-04 | An **unrelated URL** that isn't a Google Maps or Apple Maps host at all (e.g. `https://example.com`) — `detect()` never classifies it as a Maps link, so it's treated the same as no link | S-4 (`not_a_link`) | `No Google Maps or Apple Maps link found.`<br>`Paste a link (full or maps.app.goo.gl)`<br>`and I'll turn it into a point.` |
 
 Steps for each: send the input → bot must reply within a few seconds with the exact text above
 (no stack trace, no silence, no crash) → mark pass/fail. A pass requires **exact** text match;
@@ -202,27 +203,33 @@ fit_ratio = correct_count / total_count
 ### 5.2 Measuring latency (`link_resolved.latency_ms`, PRD metric 4: median ≤ 3s, fail > 8s)
 
 Every reply emits one `link_resolved` JSON log line to stdout (`bot/observability.py`), containing
-`{format, outcome, latency_ms, kind}`. Pull it out of the container logs:
+`{format, provider, outcome, point_source, latency_ms, kind}` (since I2, `bot/handlers/message.py`
+— the log now carries both providers; this pack is Google-only, so every jq recipe below filters
+`.provider == "google"` to keep Apple requests, which have extra network hops, out of the median;
+the live-tail grep below is unfiltered and shows both providers).
+Pull it out of the container logs:
 
 ```
 # Note: docker compose prefixes each line with the service name (e.g. "bot-1  | "), which
 # breaks jq parsing — use --no-log-prefix to get raw JSON lines.
 
-# Tail all link_resolved events as they happen, pretty-printed:
+# Tail all link_resolved events as they happen (both providers; raw JSON, not pretty-printed):
 docker compose logs -f --no-log-prefix bot | grep --line-buffered '"event": "link_resolved"'
 
-# After the run: dump every link_resolved event as one JSON object per line (jq -c),
-# filtered to the `event` field via jq itself (more robust than grep against log noise):
-docker compose logs --no-log-prefix bot | grep '{' | jq -c 'select(.event == "link_resolved")'
-
-# Extract just the latency values (ms), one per line, for a set of successful resolves:
+# After the run: dump every Google link_resolved event as one JSON object per line (jq -c),
+# filtered to the `event` and `provider` fields via jq itself (more robust than grep against log
+# noise):
 docker compose logs --no-log-prefix bot | grep '{' \
-  | jq 'select(.event == "link_resolved" and .outcome == "success") | .latency_ms'
+  | jq -c 'select(.event == "link_resolved" and .provider == "google")'
+
+# Extract just the latency values (ms), one per line, for a set of successful Google resolves:
+docker compose logs --no-log-prefix bot | grep '{' \
+  | jq 'select(.event == "link_resolved" and .outcome == "success" and .provider == "google") | .latency_ms'
 
 # Median over that run: sort the latency_ms values and take the middle one (or the mean of the
 # two middle values if the count is even) — no extra tooling required for ~50 samples, e.g.:
 docker compose logs --no-log-prefix bot | grep '{' \
-  | jq 'select(.event == "link_resolved" and .outcome == "success") | .latency_ms' \
+  | jq 'select(.event == "link_resolved" and .outcome == "success" and .provider == "google") | .latency_ms' \
   | sort -n | awk '{a[NR]=$1} END {print (NR%2==1) ? a[(NR+1)/2] : (a[NR/2]+a[NR/2+1])/2}'
 ```
 

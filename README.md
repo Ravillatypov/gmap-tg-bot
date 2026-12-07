@@ -1,13 +1,16 @@
 # gmap-tg
 
-A personal, stateless Telegram bot that turns a Google Maps link into a location/venue and
-deep-links to the major navigation apps. Send it a Google Maps link (full URL or
-`maps.app.goo.gl` short link) and it replies with the place as a Telegram point plus one-tap
-buttons to open it in Waze, Uber, or Google Maps.
+A personal, stateless Telegram bot that turns a Google Maps or Apple Maps link into a
+location/venue and deep-links to the major navigation apps. Send it a map link and it replies
+with the place as a Telegram point plus one-tap buttons to open it in Waze, Uber, or Google Maps.
 
 ## What it does / How to use
 
-Send the bot a message containing a Google Maps link. Two link formats are supported:
+Send the bot a message containing a Google Maps or Apple Maps link. The bot answers the first
+link it finds in the message, whichever provider it is — a message carrying both a Google and an
+Apple link gets a reply for whichever one appears earlier in the text, the other is ignored.
+
+### Google Maps (2 formats)
 
 - **Full URL** — any `https://` link on a `*.google.<tld>` host, where either the path starts
   with `/maps` or the host itself starts with `maps.`. This covers both
@@ -19,6 +22,28 @@ Not supported: legacy `https://goo.gl/maps/...` short links — the bot recogniz
 replies that the format isn't supported (see error screens below). Only `maps.app.goo.gl` short
 links work.
 
+### Apple Maps (3 formats)
+
+- **Format 1 — coordinates in the link.** A `https://maps.apple.com/...` link whose query string
+  already carries a coordinate pair (`ll=`, `coordinate=`, or `q=<lat,lng>`) resolves to a point
+  with no network call at all.
+- **Format 2 — a place reference.** Either the `https://maps.apple/p/<id>` short link that
+  iPhone's Share sheet produces, or a full `maps.apple.com` link carrying an id parameter
+  (`auid=`/`place-id=`). The bot follows the short link's redirect (one retry if a trailing `.`
+  got clipped off the id by message formatting) and/or fetches the Apple-hosted place page to
+  read its title and coordinates from the page's metadata.
+- **Format 3 — an address or search text, no coordinates or id.** A `maps.apple.com` link whose
+  query string only carries `address=` and/or `q=<text>` (optionally `name=`). The bot geocodes
+  that text through Google's Places API (New) Text Search, biased by an `sll=` hint on the link
+  if present — **this is the one format that needs `GOOGLE_MAPS_API_KEY`**, see
+  [Get secrets](#get-secrets) below. Because a geocoded point isn't a direct link/place match, the
+  reply's address is prefixed with "Found by address — check the point" as a reminder to
+  double-check it before navigating.
+
+Not supported: Apple `/guides`, `/look-around`, and `/imagecollection` links, and links that carry
+no coordinates, id, address, or query at all (e.g. plain directions links) — recognized as Apple
+Maps links but answered with the unsupported-format error, same as a legacy `goo.gl/maps` link.
+
 Once a link resolves, the bot replies with:
 
 - A **venue** (place has a name) or a **location** (coordinates only, no place name) — whichever
@@ -29,19 +54,27 @@ Once a link resolves, the bot replies with:
   3. **Open in Google Maps**
 
   There is no Bolt button — Bolt was considered during design but dropped from MVP scope by an
-  explicit product decision, so it never shipped.
+  explicit product decision, so it never shipped. There is also no "Open in Apple Maps" button —
+  out of scope for this iteration (US-8 candidate).
 
-`/start` and `/help` both show the same short onboarding message explaining what to send.
+`/start` and `/help` both show the same short onboarding message, naming both Google Maps and
+Apple Maps.
 
-If the message can't be turned into a point, the bot replies with one of three short error
+If the message can't be turned into a point, the bot replies with one of four short error
 messages instead of a location:
 
-- **Unsupported link format** — the message contains a link, but it's not a Google Maps link the
-  bot understands (e.g. a legacy `goo.gl/maps/...` short link, or an unrelated URL).
-- **Couldn't resolve the link** — the message contains a Google Maps link in a supported format,
-  but resolving it failed (the link is broken, expired, or the request otherwise didn't return
-  coordinates).
-- **No link found** — the message doesn't contain a link at all.
+- **Unsupported link format** — the message contains a link the bot recognizes as a Google Maps
+  or Apple Maps link, but in a format it doesn't support (e.g. a legacy `goo.gl/maps/...` short
+  link, an Apple `/guides` link — or an Apple format-3 link when `GOOGLE_MAPS_API_KEY` isn't
+  configured, see below).
+- **Couldn't resolve the link** — the message contains a Maps link in a supported format, but
+  resolving it failed (the link is broken, expired, the request timed out, or otherwise didn't
+  return coordinates).
+- **Couldn't find this address** — Apple format 3 only: the geocoding request succeeded, but no
+  matching place was found for the address/query text — distinct from the previous error, where
+  the link itself (or the request) was the problem.
+- **No link found** — the message doesn't contain a link at all, including an unrelated URL
+  (e.g. `https://example.com`) that isn't a Google Maps or Apple Maps host.
 
 ## Get secrets
 
@@ -57,22 +90,37 @@ both environments.
 4. Repeat steps 2-3 a second time to create a **separate** bot for the other environment (e.g.
    `yourname_dev_bot` and `yourname_bot`), so dev and prod never share a token.
 
-### Google Maps API key (optional)
+### Google Maps API key (required for Apple format 3)
 
-`GOOGLE_MAPS_API_KEY` enables a fallback for short links (`maps.app.goo.gl`) whose destination
-carries only a place name/address (no coordinates in the URL — typical for `ftid` place links):
-the bot looks the place up via the Places API (New) **Text Search** endpoint
-(`places:searchText`) with the key. Requires "Places API (New)" enabled on the key's project.
-Leaving `GOOGLE_MAPS_API_KEY` empty disables the fallback — such links will fail with the
-"couldn't resolve the link" error instead.
+`GOOGLE_MAPS_API_KEY` is **required for Apple Maps format 3** (address/query-only links, see
+[What it does](#what-it-does--how-to-use) above) — without it, those links fail with the generic
+"unsupported link format" error, after a WARN log line that never includes the key value itself
+(`bot/resolver/__init__.py`'s
+`logger.warning("Apple geocode strategy chosen but GOOGLE_MAPS_API_KEY is not configured")`).
+
+The same key also enables an optional fallback for Google short links (`maps.app.goo.gl`) whose
+destination carries only a place name/address (no coordinates in the URL — typical for `ftid`
+place links); leaving the key empty just disables that fallback, Google links otherwise work the
+same as always.
+
+Both uses go through the same endpoint: the Places API (New) **Text Search** endpoint
+(`places:searchText`, `bot/resolver/resolve_api.py`). This needs:
+
+1. **"Places API (New)"** enabled on the key's project.
+2. **Billing enabled** on that project — Places API (New) requires a billing account on the
+   project (even within any free monthly usage); a key without billing returns a 401/403 that the
+   bot folds into the generic "couldn't resolve the link" error. It's not silent, though: the bot
+   logs a WARN line — `Places searchText returned %s - check GOOGLE_MAPS_API_KEY config`
+   (`bot/resolver/resolve_api.py`) — on exactly that response, which is the way to notice a
+   billing/key problem rather than a genuinely broken link.
 
 To get a key:
 
 1. Open the [Google Cloud Console](https://console.cloud.google.com/) and create (or select) a
    project.
-2. Enable the **Routes API** for that project.
+2. Enable **billing** for that project, then enable the **Places API (New)** API.
 3. Go to **APIs & Services > Credentials**, create an **API key**, and (recommended) restrict it
-   to the Routes API.
+   to the Places API (New).
 4. Copy the key into `GOOGLE_MAPS_API_KEY` in your `.env`.
 
 ## Requirements
@@ -91,9 +139,10 @@ To get a key:
 | Var | Required | Default | Purpose |
 | --- | --- | --- | --- |
 | `TELEGRAM_BOT_TOKEN` | yes | — | Bot token from [@BotFather](https://t.me/BotFather); dev and prod use different tokens (different bots). |
-| `GOOGLE_MAPS_API_KEY` | no | `None` (empty string is treated as unset) | Enables the Places Text Search fallback (`places:searchText`, ADR-0001) for short links that resolve to a place name/address but no coordinates. Needs "Places API (New)" enabled. Empty = follow-redirect only. |
+| `GOOGLE_MAPS_API_KEY` | no, but **required for Apple format 3** | `None` (empty string is treated as unset) | Places API (New) Text Search key (`places:searchText`). Required for Apple Maps format-3 links (address/query only, needs "Places API (New)" + billing on the project); also enables the Google `ftid`-only short-link fallback. Empty = Apple format 3 answers with the unsupported-format error, Google falls back to follow-redirect only. |
 | `LOG_LEVEL` | no | `INFO` (the **dev** overlay, `compose.override.yaml`, forces `DEBUG`; the **prod** overlay, `compose.prod.yaml`, explicitly sets `INFO`) | Logging verbosity. |
-| `HTTP_TIMEOUT` | no | `6` (seconds) | Timeout for outgoing HTTP requests (latency NFR). |
+| `HTTP_TIMEOUT` | no | `6` (seconds) | Timeout for a single outgoing HTTP request (latency NFR). |
+| `RESOLVE_DEADLINE` | no | `8` (seconds) | Overall deadline for one `resolve()` call — every network hop (redirect follow, place-page fetch, geocode request) together must finish within this, or the attempt collapses to the "couldn't resolve the link" error. |
 
 ## Dev
 
@@ -167,17 +216,34 @@ log lines additionally carry `event` (the event name, matching `message`) so you
 it directly, e.g. `jq 'select(.event == "link_resolved")'`. Two events, emitted from
 `bot/handlers/message.py`, add extra fields on top of those standard ones:
 
-- **`link_received`** — logged right after a message is scanned for a link, before resolving it.
+- **`link_received`** (`bot/handlers/message.py:55`) — logged right after a message is scanned
+  for a link, before resolving it.
   - `format` — the detected link shape: `full_url`, `short_link`, `unsupported_link`, or
     `no_link`.
-- **`link_resolved`** — logged after the resolve attempt finishes.
-  - `format` — same value as the `link_received` event for this message.
+  - `provider` — `google`, `apple`, or `null` when `format` is `no_link`.
+- **`link_resolved`** (`bot/handlers/message.py:80-89`) — logged after the resolve attempt
+  finishes.
+  - `format`, `provider` — same meaning and values as on `link_received`, for this message.
   - `outcome` — `success`, or one of the resolve-error kinds: `not_a_link`,
-    `unsupported_format`, `resolve_failed`.
+    `unsupported_format`, `resolve_failed`, or `place_not_found` (Apple format 3 only: the
+    geocoding request succeeded but matched no place).
+  - `point_source` — how the point was obtained: `link` (coordinates from the URL, or Google's
+    `ftid` fallback via Places),
+    `link_weak` (a weaker coordinate hint, e.g. Apple's `sll=`), `place_page` (fetched from
+    Apple's place page), `geocoded` (via Places Text Search), or `null` on any error outcome.
   - `kind` — `venue` (place has a name), `location` (coordinates only), or `null` on any error
     outcome.
   - `latency_ms` — time in milliseconds spent inside the resolve call (does not include sending
     the "typing" indicator).
+
+A venue whose `point_source` is `geocoded` or `link_weak` has its address prefixed with
+"Found by address — check the point" (`bot/replies/texts.py`'s `CHECK_POINT_MARK`) — those two
+sources aren't a direct link/place match, so the reply asks you to double-check the point.
+
+Apple format 3 without a configured `GOOGLE_MAPS_API_KEY` still emits a `link_resolved` event —
+with `outcome=unsupported_format`, `provider=apple`, and `point_source=null` — it never reaches
+`outcome=place_not_found`, since the geocode request never gets made. That event is accompanied
+by an extra WARN log line from `bot.resolver`, see [Get secrets](#get-secrets) above.
 
 **Privacy invariant:** neither event ever includes the raw message text or the (original or
 resolved) URL — only the fields listed above, plus the standard `ts`/`level`/`logger`/`message`/
@@ -189,7 +255,8 @@ show):
 ```
 docker compose logs bot | jq -c 'select(.event == "link_resolved" and .outcome != "success")'
 # {"ts":"...","level":"INFO","logger":"bot.handlers.message","message":"link_resolved",
-#  "event":"link_resolved","format":"short_link","outcome":"resolve_failed","latency_ms":842,"kind":null}
+#  "event":"link_resolved","format":"short_link","provider":"google","outcome":"resolve_failed",
+#  "point_source":null,"latency_ms":842,"kind":null}
 ```
 
 ## Tests
