@@ -293,3 +293,72 @@ class TestMalformedResponseBodyNeverRaises:
         result = await resolve_via_places(TEXT_QUERY, SHORT_URL, _settings_with_key())
 
         assert result == ResolveError("resolve_failed")
+
+    @respx.mock
+    async def test_non_numeric_coordinate_returns_resolve_failed_not_raises(self):
+        """float("abc") raises ValueError - must degrade to resolve_failed, not
+        propagate (regression: a prior refactor dropped ValueError from the
+        except tuple in bot.resolver.resolve_api.search_text)."""
+        respx.post(PLACES_SEARCH_TEXT_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={"places": [{"location": {"latitude": "abc", "longitude": 24.7454}}]},
+            )
+        )
+
+        from bot.resolver.resolve_api import resolve_via_places
+
+        result = await resolve_via_places(TEXT_QUERY, SHORT_URL, _settings_with_key())
+
+        assert result == ResolveError("resolve_failed")
+
+
+class TestExceptionFamilySiblingsNeverEscape:
+    """Security review round 2 (finding class ``incomplete-error-family-mapping``,
+    a repeat of the class already found on round 1 for ``ValueError`` at the
+    ``float(location[...])`` site - see
+    ``20261206-security-review-must-close-exception-classes-not-instances``):
+    every sibling exception in the same three families must degrade to
+    ``resolve_failed`` too, not just the one instance a reviewer happened to
+    name first. Each case below raises a *different* exception type than the
+    one already covered by an existing test, from the same ``except`` clause.
+    """
+
+    @respx.mock
+    @pytest.mark.parametrize(
+        "case",
+        [
+            "huge_integer_coordinate",  # float(10**400) -> OverflowError, not ValueError
+            "deeply_nested_json_body",  # json.loads(...) -> RecursionError, not ValueError
+            "nan_in_location_bias",  # httpx encode_json(allow_nan=False) -> ValueError, not httpx.HTTPError
+            "lone_surrogate_in_text_query",  # body.encode("utf-8") -> UnicodeEncodeError, not httpx.HTTPError
+        ],
+    )
+    async def test_sibling_exception_returns_resolve_failed(self, case):
+        from bot.resolver.resolve_api import resolve_via_places, search_text
+
+        if case == "huge_integer_coordinate":
+            respx.post(PLACES_SEARCH_TEXT_ENDPOINT).mock(
+                return_value=httpx.Response(
+                    200,
+                    json={"places": [{"location": {"latitude": 10**400, "longitude": 24.7454}}]},
+                )
+            )
+            result = await resolve_via_places(TEXT_QUERY, SHORT_URL, _settings_with_key())
+        elif case == "deeply_nested_json_body":
+            depth = 20000
+            nested_array = ("[" * depth) + ("]" * depth)
+            respx.post(PLACES_SEARCH_TEXT_ENDPOINT).mock(
+                return_value=httpx.Response(200, content=nested_array.encode(), headers={"content-type": "application/json"})
+            )
+            result = await resolve_via_places(TEXT_QUERY, SHORT_URL, _settings_with_key())
+        elif case == "nan_in_location_bias":
+            # No respx route needed: httpx's json= encoding raises before any
+            # network I/O is attempted.
+            result = await search_text(TEXT_QUERY, SHORT_URL, _settings_with_key(), bias=(float("nan"), 24.7454))
+        else:
+            # Same guarantee: the surrogate blows up request encoding, not the
+            # network layer.
+            result = await resolve_via_places("\ud800", SHORT_URL, _settings_with_key())
+
+        assert result == ResolveError("resolve_failed")

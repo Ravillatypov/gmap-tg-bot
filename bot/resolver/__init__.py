@@ -29,9 +29,16 @@ Branches:
   ``"place_page"`` (task_001, GTG-013) dispatches to
   ``apple_place_page.lookup()`` - a lookup-stage failure (missing meta,
   network error) collapses to ``ResolveError("resolve_failed")``, not
-  ``"unsupported_format"`` (the strategy itself was recognized); ``"unsupported"``,
-  a parser-level ``ResolveError``, or the not-yet-implemented ``"geocode"``
-  strategy (GTG-014) collapse to ``ResolveError("unsupported_format")``.
+  ``"unsupported_format"`` (the strategy itself was recognized); ``"geocode"``
+  (format 3, task_001, GTG-014) dispatches to ``_resolve_apple_geocode()``:
+  with ``settings.google_maps_api_key`` configured, geocodes
+  ``geocode_text(parsed)`` (biased by ``parsed.bias``) through the
+  ``Geocoder`` from ``get_geocoder()``, tagging the result
+  ``point_source="geocoded"``; without a key, logs a WARN (never the key
+  value) and degrades to ``ResolveError("unsupported_format")`` - there is no
+  coordinateless point to silently fall back to, unlike the Google
+  ``ftid``-fallback. ``"unsupported"`` or a parser-level ``ResolveError``
+  collapse to ``ResolveError("unsupported_format")``.
 - ``provider == "apple"``, ``short_link`` (task_001, GTG-012) ->
   ``_resolve_apple_short_link()``: ``follow_redirect(provider="apple")`` to the
   final ``maps.apple.com`` URL (with a single trailing-dot retry on
@@ -42,23 +49,27 @@ Branches:
   branch, not a crash).
 
 ``resolve_via_places``, ``follow_redirect``, ``parse_apple_url``,
-``choose_strategy`` and ``lookup`` are all imported by name (not via a
-qualified module reference) so tests can monkeypatch them directly on
-``bot.resolver``, per spec.md §3's sketched contract.
+``choose_strategy``, ``lookup`` and ``get_geocoder`` are all imported by name
+(not via a qualified module reference) so tests can monkeypatch them directly
+on ``bot.resolver``, per spec.md §3's sketched contract.
 """
 
 import asyncio
+import logging
 
 from bot.config import Settings
 from bot.models import ResolvedPoint, ResolveError
-from bot.resolver.apple_parser import choose_strategy, parse_apple_url
+from bot.resolver.apple_parser import AppleParse, choose_strategy, geocode_text, parse_apple_url
 from bot.resolver.apple_place_page import lookup
 from bot.resolver.detect import DetectedLink, detect
+from bot.resolver.geocoder import GeocodeQuery, get_geocoder
 from bot.resolver.resolve_api import resolve_via_places
 from bot.resolver.shortlink import follow_redirect
 from bot.resolver.url_parser import extract_place_query, parse_full_url
 
 __all__ = ["resolve"]
+
+logger = logging.getLogger(__name__)
 
 
 async def resolve(text: str, settings: Settings) -> ResolvedPoint | ResolveError:
@@ -132,8 +143,11 @@ async def _apple_point_from_url(url: str, settings: Settings) -> ResolvedPoint |
     if strategy == "place_page":
         return await lookup(parsed.place_ref, url, settings)
 
+    if strategy == "geocode":
+        return await _resolve_apple_geocode(parsed, url, settings)
+
     if strategy not in ("link", "link_weak"):
-        # "unsupported", or not-yet-implemented "geocode" (GTG-014).
+        # Only "unsupported" remains here.
         return ResolveError("unsupported_format")
 
     lat, lng = parsed.coords
@@ -147,6 +161,31 @@ async def _apple_point_from_url(url: str, settings: Settings) -> ResolvedPoint |
         provider="apple",
         point_source=strategy,
     )
+
+
+async def _resolve_apple_geocode(parsed: AppleParse, url: str, settings: Settings) -> ResolvedPoint | ResolveError:
+    """Apple geocode strategy (format 3, task_001, GTG-014, solution I2 seam s9).
+
+    No key configured -> WARN (never the key value) + ``ResolveError("unsupported_format")``
+    (S-2/A); unlike the Google ``ftid``-fallback, there is no coordinateless
+    point to silently degrade to here.
+    """
+    geocoder = get_geocoder(settings)
+    if geocoder is None:
+        logger.warning("Apple geocode strategy chosen but GOOGLE_MAPS_API_KEY is not configured")
+        return ResolveError("unsupported_format")
+
+    text = geocode_text(parsed)
+    if text is None:
+        # Defensive: choose_strategy() already guarantees this is not None for "geocode".
+        return ResolveError("unsupported_format")
+
+    result = await geocoder.geocode(GeocodeQuery(text=text, bias=parsed.bias))
+    if isinstance(result, ResolvedPoint):
+        result.source_url = url
+        result.provider = "apple"
+        result.point_source = "geocoded"
+    return result
 
 
 async def _resolve_apple_full_url(detected: DetectedLink, settings: Settings) -> ResolvedPoint | ResolveError:

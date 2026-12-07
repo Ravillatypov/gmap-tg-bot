@@ -28,6 +28,7 @@ individual ``ImportError`` failures per test.
 """
 
 import asyncio
+import logging
 import time
 
 import httpx
@@ -817,3 +818,251 @@ class TestResolveNeverRaises:
         result = await resolve(text, settings_without_key())
 
         assert isinstance(result, ResolvedPoint | ResolveError)
+
+
+# ---------------------------------------------------------------------------
+# GTG-014 (task_001): Apple geocode strategy (format 3) - address/text-query-only
+# Apple links, dispatched through a new ``_resolve_apple_geocode`` helper in
+# ``_apple_point_from_url``. ``bot.resolver.geocoder.get_geocoder``/``GeocodeQuery``
+# are imported by name into ``bot.resolver`` (solution I2 seam s9), so tests
+# monkeypatch ``resolver_module.get_geocoder`` - never
+# ``bot.resolver.geocoder.get_geocoder`` - per lesson
+# 20261124-guard-test-must-check-consumer-namespace-not-patch-source.
+# ---------------------------------------------------------------------------
+
+
+class _RecordingGeocoder:
+    """Protocol-shaped double (lesson 20261119-fake-external-api-must-model-
+    protocol-sentinels): same async ``geocode(self, query) -> ResolvedPoint |
+    ResolveError`` shape as the real ``Geocoder``, returns real ``ResolveError``
+    sentinels (never a bare string/None), and records every ``GeocodeQuery`` it
+    receives for the caller to inspect.
+    """
+
+    def __init__(self, result: ResolvedPoint | ResolveError) -> None:
+        self._result = result
+        self.received: list[object] = []
+
+    async def geocode(self, query: object) -> ResolvedPoint | ResolveError:
+        self.received.append(query)
+        return self._result
+
+
+class TestAppleFullUrlGeocode:
+    """Apple full_url with only an address/text query (format 3, task_001,
+    GTG-014): choose_strategy() == "geocode" dispatches through the new
+    ``_resolve_apple_geocode`` helper to the (monkeypatched) ``get_geocoder()``'s
+    ``Geocoder``, tagging the result ``provider="apple"``/``point_source="geocoded"``
+    and setting the original ``url`` as ``source_url`` - the same pattern already
+    used for ``"link"``/``"link_weak"``.
+    """
+
+    @respx.mock
+    async def test_address_only_with_key_resolves_via_the_geocoder(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        from bot.resolver.apple_parser import geocode_text, parse_apple_url
+
+        url = "https://maps.apple.com/?address=Rustaveli+Ave+12,+Tbilisi"
+        parsed = parse_apple_url(url)
+        assert not isinstance(parsed, ResolveError)  # sanity: fixture URL is actually parsable
+
+        geocoder = _RecordingGeocoder(ResolvedPoint(lat=1.0, lng=2.0, title=None, address=None, source_url=""))
+        monkeypatch.setattr(resolver_module, "get_geocoder", lambda settings: geocoder)
+
+        from bot.resolver import resolve
+
+        result = await resolve(url, settings_with_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.point_source == "geocoded"
+        assert result.provider == "apple"
+        assert result.source_url == url
+        assert len(geocoder.received) == 1
+        assert geocoder.received[0].text == geocode_text(parsed)
+
+    @respx.mock
+    async def test_sll_bias_reaches_the_geocode_query_and_strategy_is_geocode_not_link_weak(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        url = "https://maps.apple.com/?sll=41.7151,44.8271&address=Rustaveli+Ave"
+        geocoder = _RecordingGeocoder(ResolvedPoint(lat=1.0, lng=2.0, title=None, address=None, source_url=""))
+        monkeypatch.setattr(resolver_module, "get_geocoder", lambda settings: geocoder)
+
+        from bot.resolver import resolve
+
+        result = await resolve(url, settings_with_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.point_source == "geocoded", "geocode_text(p) is checked before the weak-coords fallback"
+        assert len(geocoder.received) == 1
+        assert geocoder.received[0].bias == APPLE_LL
+
+    @respx.mock
+    async def test_geocoder_place_not_found_propagates_as_place_not_found(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        geocoder = _RecordingGeocoder(ResolveError("place_not_found"))
+        monkeypatch.setattr(resolver_module, "get_geocoder", lambda settings: geocoder)
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?address=Nowhere+At+All", settings_with_key())
+
+        assert result == ResolveError("place_not_found")
+
+    @respx.mock
+    async def test_geocoder_resolve_failed_propagates_as_resolve_failed(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        geocoder = _RecordingGeocoder(ResolveError("resolve_failed"))
+        monkeypatch.setattr(resolver_module, "get_geocoder", lambda settings: geocoder)
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?address=Rustaveli+Ave", settings_with_key())
+
+        assert result == ResolveError("resolve_failed")
+
+    @respx.mock
+    async def test_address_only_without_key_is_unsupported_format_with_warning_and_no_http(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        """No respx route is registered: a stray HTTP call would raise respx's
+        own AllMockedAssertionError rather than the test silently passing."""
+        from bot.resolver import resolve
+
+        with caplog.at_level(logging.WARNING):
+            result = await resolve("https://maps.apple.com/?address=Rustaveli+Ave+12,+Tbilisi", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+        warning_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warning_records) >= 1
+        for record in caplog.records:
+            assert API_KEY not in record.getMessage()
+
+
+class TestAppleGeocodeDefensiveTextIsNoneBranch:
+    """Defensive branch (spec.md contract, negative-branch-coverage-gap lesson
+    20261206): choose_strategy() only ever returns "geocode" when
+    geocode_text(p) is not None, but _resolve_apple_geocode still guards for a
+    forced/mocked "geocode" strategy with no usable text, degrading to
+    unsupported_format instead of calling the geocoder with an empty query."""
+
+    @respx.mock
+    async def test_forced_geocode_strategy_without_usable_text_is_unsupported_format(
+        self, monkeypatch: pytest.MonkeyPatch
+    ) -> None:
+        monkeypatch.setattr(resolver_module, "choose_strategy", lambda p: "geocode")
+        geocoder = _RecordingGeocoder(ResolvedPoint(lat=1.0, lng=2.0, title=None, address=None, source_url=""))
+        monkeypatch.setattr(resolver_module, "get_geocoder", lambda settings: geocoder)
+
+        from bot.resolver import resolve
+
+        # Coordinates-only URL: AppleParse has no title/address/query -> geocode_text(p) is None.
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_with_key())
+
+        assert result == ResolveError("unsupported_format")
+        assert geocoder.received == [], "the geocoder must not be called when geocode_text(p) is None"
+
+
+class TestAppleGeocodeCrossKeyToggle:
+    """Lesson 20260730-review-fixes-must-cross-test-each-other: WARN-without-key
+    and successful-geocode-with-key are two independent outcomes gated by the
+    same ``settings.google_maps_api_key`` on the SAME url/strategy - toggling
+    only the key (not the URL) proves the two branches share one gate that a
+    future fix to either side cannot silently break for the other."""
+
+    URL = "https://maps.apple.com/?address=Rustaveli+Ave+12,+Tbilisi"
+
+    @respx.mock
+    async def test_without_key_is_unsupported_format_without_any_http_or_geocoder_call(
+        self, caplog: pytest.LogCaptureFixture
+    ) -> None:
+        from bot.resolver import resolve
+
+        with caplog.at_level(logging.WARNING):
+            result = await resolve(self.URL, settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+        warning_records = [r for r in caplog.records if r.levelno >= logging.WARNING]
+        assert len(warning_records) >= 1
+        for record in caplog.records:
+            assert API_KEY not in record.getMessage()
+
+    @respx.mock
+    async def test_with_key_resolves_through_the_geocoder(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        geocoder = _RecordingGeocoder(ResolvedPoint(lat=1.0, lng=2.0, title=None, address=None, source_url=""))
+        monkeypatch.setattr(resolver_module, "get_geocoder", lambda settings: geocoder)
+
+        from bot.resolver import resolve
+
+        result = await resolve(self.URL, settings_with_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.point_source == "geocoded"
+        assert result.provider == "apple"
+        assert result.source_url == self.URL
+        assert len(geocoder.received) == 1
+
+
+class TestAppleGeocodeEndToEndThroughRealGeocoder:
+    """No monkeypatch of get_geocoder at all: proves the real
+    bot.resolver.geocoder.get_geocoder/GooglePlacesGeocoder are actually wired
+    into the dispatcher (through respx-mocked HTTP), not just a name that
+    every other test in this file patches over."""
+
+    @respx.mock
+    async def test_address_with_key_resolves_through_the_real_places_geocoder(self) -> None:
+        respx.post(PLACES_SEARCH_TEXT_ENDPOINT).mock(
+            return_value=httpx.Response(
+                200,
+                json={
+                    "places": [
+                        {
+                            "location": {"latitude": 41.7151, "longitude": 44.8271},
+                            "displayName": {"text": "Rustaveli Cafe"},
+                            "formattedAddress": "Rustaveli Ave 12, Tbilisi",
+                        }
+                    ]
+                },
+            )
+        )
+
+        from bot.resolver import resolve
+
+        url = "https://maps.apple.com/?address=Rustaveli+Ave+12,+Tbilisi"
+        result = await resolve(url, settings_with_key())
+
+        assert isinstance(result, ResolvedPoint)
+        assert result.provider == "apple"
+        assert result.point_source == "geocoded"
+        assert result.lat == pytest.approx(41.7151)
+        assert result.lng == pytest.approx(44.8271)
+        assert result.title == "Rustaveli Cafe"
+        assert result.source_url == url
+
+
+class TestAppleGeocodeNegativeBranchesStillGreen:
+    """Lesson 20261206-negative-branch-coverage-gap-on-condition-removal:
+    inserting the new "geocode" branch ahead of
+    ``if strategy not in ("link", "link_weak")`` must not quietly change what
+    the remaining negative branches (unsupported strategy, parser error) map
+    to. These re-run the existing, unmodified assertions explicitly as part of
+    this task's own test file, rather than relying on "the whole suite stayed
+    green" to notice a regression here.
+    """
+
+    @respx.mock
+    async def test_unsupported_strategy_still_maps_to_unsupported_format(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(resolver_module, "choose_strategy", lambda p: "unsupported")
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
+
+    @respx.mock
+    async def test_parser_error_still_maps_to_unsupported_format(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        monkeypatch.setattr(resolver_module, "parse_apple_url", lambda url: ResolveError("resolve_failed"))
+
+        from bot.resolver import resolve
+
+        result = await resolve("https://maps.apple.com/?ll=41.7151,44.8271", settings_without_key())
+
+        assert result == ResolveError("unsupported_format")
