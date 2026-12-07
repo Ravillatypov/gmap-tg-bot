@@ -17,6 +17,15 @@ protocol must model real quirks, not one idealized tag shape, and both
 directions of the 256 KiB cutoff per the lesson on guard branches that are
 only ever exercised from one side.
 
+task_001 (GTG-016) adds direct unit tests of ``_find_meta_content`` /
+``_parse_meta_attrs`` for a second quadratic-backtracking regex in the same
+module, ``_ATTR_RE`` - the sibling of ``_META_TAG_RE`` (closed in GTG-013)
+that a round-2 review found still open on a long attr-less ``[\\w:-]`` run
+inside an already-found ``<meta ...>`` tag. These are plain sync functions
+(no ``respx``/``lookup()``) since the defect lives below the HTTP layer,
+per the lesson that review fixes for siblings of the same mechanism must be
+tested as a class of inputs, not the one reported shape.
+
 Imports of ``bot.resolver.apple_place_page`` are done lazily inside each test
 function (not at module level), matching ``tests/test_shortlink.py``: while
 the module does not exist yet, a module-level import would turn every test in
@@ -330,15 +339,22 @@ class TestBodySizeBoundary:
 
 
 class TestUnterminatedMetaTagIsNotQuadratic:
-    """A `<meta` run with no closing `>` anywhere in the body must not make
-    the meta-tag regex backtrack quadratically - that would block the event
-    loop from inside an async handler for longer than any timeout can
-    interrupt (asyncio.timeout only ever gets a chance to fire between
-    awaits, never mid-regex)."""
+    """A `<meta` run with no closing `>` anywhere after it - the only `>`
+    characters in the body belong to the two tags before it (`<html>`,
+    `<head>`), none follow `<meta` itself - must not make the meta-tag regex
+    backtrack quadratically - that would block the event loop from inside an
+    async handler for longer than any timeout can interrupt (asyncio.timeout
+    only ever gets a chance to fire between awaits, never mid-regex).
+
+    task_001 (GTG-016): the body is now `<html><head><meta` followed only by
+    filler up to `MAX_BODY_BYTES - 32`, with no other tag at all after it -
+    the previous fixture's trailing `<body></body></html>` put a `>` after
+    the run too (just one `_META_TAG_RE` could never reach), which review
+    found did not actually prove "no `>` after the run"."""
 
     @respx.mock
     async def test_unterminated_meta_run_resolves_within_a_second(self) -> None:
-        body = b"<html><head><meta" + b" " * 32_000 + b"<body></body></html>"
+        body = b"<html><head><meta" + b" " * (MAX_BODY_BYTES - 32)
         respx.get(PLACE_PAGE_URL).mock(return_value=httpx.Response(200, content=body))
 
         from bot.resolver.apple_place_page import lookup
@@ -349,6 +365,151 @@ class TestUnterminatedMetaTagIsNotQuadratic:
 
         assert result == ResolveError("resolve_failed")
         assert elapsed < 1.0
+
+
+class TestAttrRegexIsNotQuadratic:
+    """``_ATTR_RE`` must not backtrack quadratically on a long ``[\\w:-]``
+    run with no ``=`` inside an already-found ``<meta ...>`` tag - the
+    sibling of the ``_META_TAG_RE`` defect closed in GTG-013, one regex
+    deeper: ``_META_TAG_RE`` finds the tag fine (it is linear), then
+    ``_parse_meta_attrs`` -> ``_ATTR_RE`` quadratically backtracks scanning
+    the attr-less run for a ``name=value`` pair that never shows up
+    (task_001, GTG-016).
+
+    Exercises ``_find_meta_content`` directly (task_001 test strategy): this
+    is the level the defect lives at, with no handler-level wrapper (retry,
+    executor, timeout, ...) standing between the test and the regex.
+
+    The closed-tag case is red on the current ``_ATTR_RE`` (review's own
+    measurement: 32 000 chars -> 7.66 s, quadratic growth) - confirmed red
+    by the tester under an external `timeout` wrapper rather than by letting
+    this suite hang for minutes on every run until the fix lands. The
+    unterminated-tag case is already green on current code: the body still
+    has a ``>`` later (in ``</head></html>``), but ``_META_TAG_RE``'s
+    ``[^<>]*`` stops dead at the ``<`` of ``</head>`` first, so it never
+    reaches that ``>`` and never matches a tag at all - ``_parse_meta_attrs``
+    / ``_ATTR_RE`` is never reached. It is included here for parity with the
+    closed case, not as proof against ``_ATTR_RE`` (see
+    ``TestUnterminatedMetaTagIsNotQuadratic`` for that regex's own coverage,
+    at the ``lookup()`` level)."""
+
+    GARBAGE_RUN_LEN = 200_000
+
+    @pytest.mark.parametrize(
+        "tail",
+        [
+            pytest.param(">", id="closed_tag"),
+            pytest.param("", id="unterminated_tag"),
+        ],
+    )
+    def test_long_word_run_without_equals_resolves_within_a_second(self, tail: str) -> None:
+        body = "<html><head><meta " + "a" * self.GARBAGE_RUN_LEN + tail + "</head></html>"
+
+        from bot.resolver.apple_place_page import _find_meta_content
+
+        start = time.monotonic()
+        result = _find_meta_content(body, "og:title")
+        elapsed = time.monotonic() - start
+
+        assert result is None
+        assert elapsed < 1.0
+
+
+class TestAttrRegexCoversTheWholeInputClass:
+    """The fix must close the whole class of attr-less ``[\\w:-]`` runs
+    inside a ``<meta ...>`` tag - mixed with ``:``/``-``, several runs in
+    the same tag, a run on either side of an already-matched valid
+    attribute - not just the one pure-``\\w`` shape covered by
+    ``TestAttrRegexIsNotQuadratic`` (lesson on closing a defect's whole
+    *class* of inputs, not the one reported instance, applied here to a
+    regex character class rather than an exception hierarchy)."""
+
+    GARBAGE_RUN_LEN = 20_000
+
+    def test_mixed_word_colon_dash_run_without_equals_resolves_within_a_second(self) -> None:
+        pattern = "a:b-c:d"
+        run = (pattern * (self.GARBAGE_RUN_LEN // len(pattern) + 1))[: self.GARBAGE_RUN_LEN]
+        tag = f"<meta {run}>"
+
+        from bot.resolver.apple_place_page import _parse_meta_attrs
+
+        start = time.monotonic()
+        attrs = _parse_meta_attrs(tag)
+        elapsed = time.monotonic() - start
+
+        assert attrs == {}
+        assert elapsed < 1.0
+
+    def test_several_attrless_runs_separated_by_spaces_resolve_within_a_second(self) -> None:
+        run = "a" * self.GARBAGE_RUN_LEN
+        tag = f"<meta {run} {run} {run}>"
+
+        from bot.resolver.apple_place_page import _parse_meta_attrs
+
+        start = time.monotonic()
+        attrs = _parse_meta_attrs(tag)
+        elapsed = time.monotonic() - start
+
+        assert attrs == {}
+        assert elapsed < 1.0
+
+    def test_valid_attribute_before_the_garbage_run_is_still_found(self) -> None:
+        run = "a" * self.GARBAGE_RUN_LEN
+        tag = f'<meta property="og:title" content="Cafe Riviera" {run}>'
+
+        from bot.resolver.apple_place_page import _parse_meta_attrs
+
+        start = time.monotonic()
+        attrs = _parse_meta_attrs(tag)
+        elapsed = time.monotonic() - start
+
+        assert attrs == {"property": "og:title", "content": "Cafe Riviera"}
+        assert elapsed < 1.0
+
+    def test_valid_attribute_after_the_garbage_run_is_still_found(self) -> None:
+        run = "a" * self.GARBAGE_RUN_LEN
+        tag = f'<meta {run} property="og:title" content="Cafe Riviera">'
+
+        from bot.resolver.apple_place_page import _parse_meta_attrs
+
+        start = time.monotonic()
+        attrs = _parse_meta_attrs(tag)
+        elapsed = time.monotonic() - start
+
+        assert attrs == {"property": "og:title", "content": "Cafe Riviera"}
+        assert elapsed < 1.0
+
+    def test_xproperty_attribute_name_is_not_recognized_as_property(self) -> None:
+        # Literal edge case from task_001: an attribute literally named
+        # "xproperty" must resolve as its own name, never as "property" -
+        # true both before and after the fix (lookbehind only restricts
+        # where a match may *start*, it never changes which name a match
+        # that does start resolves to).
+        tag = '<meta xproperty="og:x">'
+
+        from bot.resolver.apple_place_page import _parse_meta_attrs
+
+        attrs = _parse_meta_attrs(tag)
+
+        assert attrs == {"xproperty": "og:x"}
+        assert "property" not in attrs
+
+    def test_attribute_name_glued_to_a_preceding_garbage_run_is_not_recognized_as_property(self) -> None:
+        # "xproperty" glued (no space) to a preceding run of word
+        # characters forms one single [\w:-]+ token - it must still resolve
+        # as that one combined name, never as "property" on its own: a
+        # lookbehind-based fix must not accidentally turn "almost matches"
+        # into "matches" by trying a new start position *inside* the glued
+        # run (the lesson on guard conditions going from "almost true" to
+        # "formally true").
+        tag = '<meta aaaaaxproperty="og:x" property="og:real">'
+
+        from bot.resolver.apple_place_page import _parse_meta_attrs
+
+        attrs = _parse_meta_attrs(tag)
+
+        assert attrs["aaaaaxproperty"] == "og:x"
+        assert attrs["property"] == "og:real"
 
 
 class TestContentEncoding:

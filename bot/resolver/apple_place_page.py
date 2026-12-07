@@ -55,7 +55,21 @@ _RESOLVE_FAILED = ResolveError("resolve_failed")
 # every space character. Excluding `<` too makes each scan stop dead at the
 # next `<`, so the match attempt is linear regardless of how the tag ends.
 _META_TAG_RE = re.compile(r"<meta\b[^<>]*>", re.IGNORECASE)
-_ATTR_RE = re.compile(r'([\w:-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
+
+# `(?<![\w:-])` before the name: without it, a long `[\w:-]+` run with no
+# `=` (e.g. a garbage attribute-less run inside an already-found `<meta
+# ...>` tag) makes `finditer` retry the match at every offset *inside* the
+# run - each attempt itself scans the remaining run length, so N start
+# positions times O(N) per attempt is quadratic. A possessive `[\w:-]++`
+# alone does not fix this: it only stops backtracking *within* one match
+# attempt, it does not stop `finditer` from starting a fresh attempt at
+# every offset - still O(n^2) (measured: n=8_000 -> 0.09s, n=32_000 -> 1.37s,
+# the same ~16x-for-4x quadratic ratio as the unfixed regex). The lookbehind
+# instead makes nearly every offset inside the run an invalid match start in
+# O(1), so there is effectively one scan of the run, not N - linear
+# regardless of run length (measured: n=32_000 -> 0.0009s, n=200_000 ->
+# 0.0057s).
+_ATTR_RE = re.compile(r'(?<![\w:-])([\w:-]+)\s*=\s*(?:"([^"]*)"|\'([^\']*)\')')
 
 
 def _parse_meta_attrs(tag: str) -> dict[str, str]:
